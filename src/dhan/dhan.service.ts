@@ -203,6 +203,25 @@ export class DhanService {
     return this.request('/positions');
   }
 
+  async exitAllPositions(): Promise<DhanApiResponse> {
+    return this.request('/positions', {
+      method: 'DELETE',
+    });
+  }
+
+  // Account Ledger Report
+  async getLedgerReport(fromDate: string, toDate: string): Promise<DhanApiResponse> {
+    const primary = await this.request(
+      `/ledger?from-date=${encodeURIComponent(fromDate)}&to-date=${encodeURIComponent(toDate)}`,
+    );
+    if (!primary.ok && primary.status === 400) {
+      return this.request(
+        `/ledger?from_date=${encodeURIComponent(fromDate)}&to_date=${encodeURIComponent(toDate)}`,
+      );
+    }
+    return primary;
+  }
+
   // Historical Trade History by Date Range (Paginated)
   async getTradeHistory(fromDate: string, toDate: string, page = 0): Promise<DhanApiResponse> {
     return this.request(`/trades/${fromDate}/${toDate}/${page}`);

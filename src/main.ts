@@ -47,6 +47,7 @@ async function bootstrap() {
     .addTag('Historical Data', 'NIFTY 50 & BANK NIFTY 5-minute historical OHLCV sync and queries')
     .addTag('Telegram', 'Telegram bot alerts and live connection configuration')
     .addTag('Webhooks', 'Dhan HQ postback webhooks and automated alert order notifications')
+    .addTag('Liquidity Sweep', 'Yahoo Finance 5m liquidity sweep monitoring and Cloud Scheduler lifecycle')
     .addTag('Firestore', 'Google Cloud Firestore database connection and operations')
     .addBearerAuth()
     .build();

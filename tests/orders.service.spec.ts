@@ -23,11 +23,14 @@ test('OrdersService (NestJS)', async (t) => {
           securityId: '45021',
           exchangeSegment: 'NSE_FNO',
           transactionType: 'BUY',
-          orderType: 'MARKET',
+          orderType: 'LIMIT',
           productType: 'INTRADAY',
           quantity: 50,
-          price: 130.0,
-          orderStatus: 'EXECUTED',
+          filledQty: 50,
+          remainingQuantity: 0,
+          price: 239.65,
+          averageTradedPrice: 218.05,
+          orderStatus: 'TRADED',
         },
       ],
     }),
@@ -80,6 +83,48 @@ test('OrdersService (NestJS)', async (t) => {
     cancelOrder: async (orderId: string) => ({
       ok: true,
       data: { orderId, orderStatus: 'CANCELLED' },
+    }),
+    exitAllPositions: async () => ({
+      ok: true,
+      data: { status: 'SUCCESS', message: 'All open positions exited successfully' },
+    }),
+    getLedgerReport: async (fromDate: string, toDate: string) => ({
+      ok: true,
+      data: [
+        {
+          dhanClientId: '1106885516',
+          narration: 'UPI Fund Pay-In',
+          voucherdate: '2026-05-01',
+          exchange: 'NSE',
+          voucherdesc: 'Receipt',
+          vouchernumber: 'REC-001',
+          debit: 0,
+          credit: 50000,
+          runbal: 150000,
+        },
+        {
+          dhanClientId: '1106885516',
+          narration: 'NSE F&O Daily Bill Settlement',
+          voucherdate: '2026-05-10',
+          exchange: 'NSE_FNO',
+          voucherdesc: 'Bill',
+          vouchernumber: 'BILL-002',
+          debit: 0,
+          credit: 720,
+          runbal: 150720,
+        },
+        {
+          dhanClientId: '1106885516',
+          narration: 'DP Charges for Equity Sale',
+          voucherdate: '2026-05-12',
+          exchange: 'NSE',
+          voucherdesc: 'DP Charge',
+          vouchernumber: 'DP-003',
+          debit: 15.93,
+          credit: 0,
+          runbal: 150704.07,
+        },
+      ],
     }),
     getTradeHistory: async (fromDate: string, toDate: string, page = 0) => ({
       ok: true,
@@ -137,6 +182,9 @@ test('OrdersService (NestJS)', async (t) => {
     const orders = await service.getOrders();
     assert.ok(Array.isArray(orders));
     assert.strictEqual(orders[0].orderId, 'DHAN-ORD-101');
+    assert.strictEqual(orders[0].price, 218.05);
+    assert.strictEqual(orders[0].averageTradedPrice, 218.05);
+    assert.strictEqual(orders[0].limitPrice, 239.65);
 
     const posData = await service.getPositions();
     assert.ok(Array.isArray(posData.positions));
@@ -195,5 +243,25 @@ test('OrdersService (NestJS)', async (t) => {
     assert.strictEqual(years[0].isCurrent, true);
     assert.ok(years[0].label.includes('Current'));
     assert.strictEqual(years[1].isCurrent, false);
+  });
+
+  await t.test('squares off all open positions on Dhan API', async () => {
+    const res = await service.squareOffAllPositions();
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.source, 'dhan_api');
+    assert.strictEqual(res.status, 'SUCCESS');
+    assert.ok(res.message.includes('exited'));
+  });
+
+  await t.test('fetches and summarizes Dhan account ledger report', async () => {
+    const ledger = await service.getLedgerReport({ financialYear: '2026-2027' });
+    assert.strictEqual(ledger.financialYear, '2026-2027');
+    assert.strictEqual(ledger.entries.length, 3);
+    assert.strictEqual(ledger.summary.totalPayins, 50000);
+    assert.strictEqual(ledger.summary.totalSettlementNet, 720);
+    assert.strictEqual(ledger.summary.totalAccountCharges, 15.93);
+    assert.strictEqual(ledger.summary.closingBalance, 150704.07);
+    assert.strictEqual(ledger.summary.openingBalance, 100000);
+    assert.strictEqual(ledger.entries[0].category, 'CHARGES_FEES');
   });
 });

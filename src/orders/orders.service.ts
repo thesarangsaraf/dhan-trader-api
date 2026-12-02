@@ -4,6 +4,7 @@ import { TelegramService } from '../telegram/telegram.service';
 import { InstrumentsService } from '../instruments/instruments.service';
 import { PlaceOrderDto } from './dto/place-order.dto';
 import { GetTradeHistoryDto } from './dto/get-trade-history.dto';
+import { GetLedgerDto } from './dto/get-ledger.dto';
 import { getAvailableFinancialYears, resolveFinancialYearDates } from './utils/financial-year.util';
 
 @Injectable()
@@ -26,6 +27,20 @@ export class OrdersService {
           || ord.tradingSymbol
           || ord.symbol;
 
+        const limitPrice = parseFloat(ord.price || 0) || 0;
+        const averageTradedPrice =
+          parseFloat(ord.averageTradedPrice ?? ord.avgTradedPrice ?? ord.tradedPrice ?? 0) || 0;
+        const executedPrice = averageTradedPrice > 0 ? averageTradedPrice : limitPrice;
+        const quantity = parseInt(ord.quantity || ord.orderQty || 0, 10);
+        const filledQty =
+          ord.filledQty !== undefined && ord.filledQty !== null
+            ? parseInt(ord.filledQty, 10)
+            : undefined;
+        const remainingQuantity =
+          ord.remainingQuantity !== undefined && ord.remainingQuantity !== null
+            ? parseInt(ord.remainingQuantity, 10)
+            : undefined;
+
         return {
           orderId: String(ord.orderId || ord.order_id || ord.dhanOrderId || ''),
           dhanClientId: ord.dhanClientId,
@@ -37,10 +52,15 @@ export class OrdersService {
           transactionType: (ord.transactionType || 'BUY').toUpperCase(),
           orderType: (ord.orderType || 'MARKET').toUpperCase(),
           productType: (ord.productType || 'INTRADAY').toUpperCase(),
-          quantity: parseInt(ord.quantity || ord.orderQty || 0, 10),
-          price: parseFloat(ord.price || 0),
+          quantity,
+          filledQty,
+          remainingQuantity,
+          price: executedPrice,
+          limitPrice: limitPrice > 0 ? limitPrice : undefined,
+          averageTradedPrice: averageTradedPrice > 0 ? averageTradedPrice : undefined,
           triggerPrice: parseFloat(ord.triggerPrice || 0),
           status: (ord.orderStatus || ord.status || 'PENDING').toUpperCase(),
+          rejectionReason: ord.omsErrorDescription || ord.rejectionReason || undefined,
           createTime: ord.createTime || ord.orderTimestamp || new Date().toISOString(),
           updateTime: ord.updateTime || new Date().toISOString(),
         };
@@ -361,6 +381,229 @@ export class OrdersService {
       || `Failed to cancel order ${orderId} on Dhan API`;
 
     throw new BadRequestException(errorMsg);
+  }
+
+  private extractDhanError(apiResult: any, fallback: string): string {
+    return (
+      apiResult?.data?.errorMessage ||
+      apiResult?.data?.message ||
+      apiResult?.data?.data?.['808'] ||
+      apiResult?.error ||
+      fallback
+    );
+  }
+
+  async squareOffAllPositions() {
+    const apiResult = await this.dhanService.exitAllPositions();
+
+    if (!apiResult.ok) {
+      throw new BadGatewayException(
+        this.extractDhanError(
+          apiResult,
+          `Failed to square off all positions on Dhan API (HTTP ${apiResult.status})`,
+        ),
+      );
+    }
+
+    const status = String(apiResult.data?.status || 'SUCCESS').toUpperCase();
+    const message =
+      apiResult.data?.message ||
+      'All open positions exited and active day orders cancelled on Dhan.';
+
+    if (typeof (this.telegramService as any)?.sendMessage === 'function') {
+      const text = [
+        '🛑 <b>SQUARE OFF ALL EXECUTED</b>',
+        `• <b>Status:</b> ${status}`,
+        `• <b>Details:</b> ${message}`,
+      ].join('\n');
+      Promise.resolve((this.telegramService as any).sendMessage(text)).catch(() => {});
+    }
+
+    return {
+      success: true,
+      source: 'dhan_api',
+      status,
+      message,
+      data: apiResult.data,
+    };
+  }
+
+  private categorizeLedgerEntry(
+    voucherDesc: string,
+    narration: string,
+    debit: number,
+    credit: number,
+  ): 'PAYIN' | 'PAYOUT' | 'CHARGES_FEES' | 'SETTLEMENT_BILL' | 'OTHER' {
+    const combined = `${voucherDesc} ${narration}`.toLowerCase();
+
+    if (
+      /\b(dp\s*charge|amc|interest|delayed\s*payment|penalty|auto\s*square|square\s*off\s*charge|call\s*&\s*trade|maintenance|gst|service\s*charge|plat?form\s*fee)\b/i.test(
+        combined,
+      )
+    ) {
+      return 'CHARGES_FEES';
+    }
+    if (
+      /\b(pay[\s-]*in|fund\s*transfer\s*in|upi|net\s*banking|imps|neft|rtgs|receipt)\b/i.test(
+        combined,
+      ) &&
+      credit >= debit
+    ) {
+      return 'PAYIN';
+    }
+    if (
+      /\b(pay[\s-]*out|withdrawal|payout|bank\s*transfer|payment)\b/i.test(combined) &&
+      debit >= credit &&
+      !combined.includes('delayed payment')
+    ) {
+      return 'PAYOUT';
+    }
+    if (
+      /\b(bill|settlement|mtm|obligation|f&o|fno|nse|bse|equity|derivative|margin)\b/i.test(
+        combined,
+      )
+    ) {
+      return 'SETTLEMENT_BILL';
+    }
+    return 'OTHER';
+  }
+
+  async getLedgerReport(dto: GetLedgerDto = {}) {
+    const { financialYear, fromDate, toDate, isCurrent } = resolveFinancialYearDates(
+      dto.financialYear,
+      dto.fromDate,
+      dto.toDate,
+    );
+
+    const apiResult = await this.dhanService.getLedgerReport(fromDate, toDate);
+    if (!apiResult.ok) {
+      const errMsg = this.extractDhanError(
+        apiResult,
+        `Failed to fetch account ledger from Dhan API (HTTP ${apiResult.status})`,
+      );
+      if (
+        apiResult.status === 404 ||
+        /no\s*(data|records?|entries)/i.test(errMsg)
+      ) {
+        return {
+          financialYear,
+          fromDate,
+          toDate,
+          isCurrent,
+          availableFinancialYears: getAvailableFinancialYears(),
+          summary: {
+            totalEntries: 0,
+            totalCredits: 0,
+            totalDebits: 0,
+            netFlow: 0,
+            totalPayins: 0,
+            totalPayouts: 0,
+            totalSettlementNet: 0,
+            totalAccountCharges: 0,
+            openingBalance: null,
+            closingBalance: null,
+          },
+          entries: [],
+        };
+      }
+      throw new BadGatewayException(errMsg);
+    }
+
+    const rawList: any[] = Array.isArray(apiResult.data)
+      ? apiResult.data
+      : Array.isArray(apiResult.data?.data)
+        ? apiResult.data.data
+        : [];
+
+    const entries = rawList.map((row: any, idx: number) => {
+      const debit = Math.round((parseFloat(String(row.debit ?? 0)) || 0) * 100) / 100;
+      const credit = Math.round((parseFloat(String(row.credit ?? 0)) || 0) * 100) / 100;
+      const runbal = Math.round((parseFloat(String(row.runbal ?? 0)) || 0) * 100) / 100;
+      const voucherdesc = String(row.voucherdesc || row.voucherDesc || '').trim();
+      const narration = String(row.narration || '').trim();
+      const voucherdate = String(row.voucherdate || row.voucherDate || '').trim();
+      const vouchernumber = String(
+        row.vouchernumber || row.voucherNumber || `LED-${idx + 1}`,
+      ).trim();
+      const exchange = String(row.exchange || '').trim();
+
+      const category = this.categorizeLedgerEntry(voucherdesc, narration, debit, credit);
+
+      return {
+        dhanClientId: row.dhanClientId ? String(row.dhanClientId) : undefined,
+        voucherNumber: vouchernumber,
+        voucherDate: voucherdate,
+        voucherDesc: voucherdesc,
+        narration,
+        exchange,
+        debit,
+        credit,
+        runbal,
+        netAmount: Math.round((credit - debit) * 100) / 100,
+        category,
+      };
+    });
+
+    // Sort newest first by voucherDate (preserving API sequence for ties)
+    const entriesDesc = [...entries].sort((a, b) => {
+      const ta = Date.parse(a.voucherDate) || 0;
+      const tb = Date.parse(b.voucherDate) || 0;
+      return tb - ta;
+    });
+
+    let totalCredits = 0;
+    let totalDebits = 0;
+    let totalPayins = 0;
+    let totalPayouts = 0;
+    let totalSettlementNet = 0;
+    let totalAccountCharges = 0;
+
+    for (const e of entries) {
+      totalCredits += e.credit;
+      totalDebits += e.debit;
+      if (e.category === 'PAYIN') {
+        totalPayins += e.credit - e.debit;
+      } else if (e.category === 'PAYOUT') {
+        totalPayouts += e.debit - e.credit;
+      } else if (e.category === 'CHARGES_FEES') {
+        totalAccountCharges += e.debit - e.credit;
+      } else if (e.category === 'SETTLEMENT_BILL') {
+        totalSettlementNet += e.credit - e.debit;
+      }
+    }
+
+    const chronological = [...entries].sort((a, b) => {
+      const ta = Date.parse(a.voucherDate) || 0;
+      const tb = Date.parse(b.voucherDate) || 0;
+      return ta - tb;
+    });
+    const oldest = chronological[0];
+    const newest = chronological[chronological.length - 1];
+    const openingBalance = oldest
+      ? Math.round((oldest.runbal - oldest.credit + oldest.debit) * 100) / 100
+      : null;
+    const closingBalance = newest ? newest.runbal : null;
+
+    return {
+      financialYear,
+      fromDate,
+      toDate,
+      isCurrent,
+      availableFinancialYears: getAvailableFinancialYears(),
+      summary: {
+        totalEntries: entriesDesc.length,
+        totalCredits: Math.round(totalCredits * 100) / 100,
+        totalDebits: Math.round(totalDebits * 100) / 100,
+        netFlow: Math.round((totalCredits - totalDebits) * 100) / 100,
+        totalPayins: Math.round(totalPayins * 100) / 100,
+        totalPayouts: Math.round(totalPayouts * 100) / 100,
+        totalSettlementNet: Math.round(totalSettlementNet * 100) / 100,
+        totalAccountCharges: Math.round(totalAccountCharges * 100) / 100,
+        openingBalance,
+        closingBalance,
+      },
+      entries: entriesDesc,
+    };
   }
 
   async getTradeHistory(dto: GetTradeHistoryDto = {}) {

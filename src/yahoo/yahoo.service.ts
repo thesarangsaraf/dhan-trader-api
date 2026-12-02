@@ -245,6 +245,7 @@ export class YahooFinanceService {
     period1?: number;
     period2?: number;
     limit?: number;
+    bypassCache?: boolean;
   }): Promise<ChartCandlesResponse> {
     const rawSymbol = options.symbol?.trim() || 'NIFTY 50';
     const yahooSymbol = this.mapToYahooSymbol(rawSymbol) || '^NSEI';
@@ -274,7 +275,7 @@ export class YahooFinanceService {
 
     const cacheKey = `${yahooSymbol}_${interval}_${range || ''}_${options.period1 || 0}_${options.period2 || 0}_${options.limit || 0}`;
     const now = Date.now();
-    const cachedCandles = this.candleCache.get(cacheKey);
+    const cachedCandles = !options.bypassCache ? this.candleCache.get(cacheKey) : undefined;
     if (cachedCandles && now - cachedCandles.timestamp < this.candleCacheTtlMs) {
       return cachedCandles.data;
     }

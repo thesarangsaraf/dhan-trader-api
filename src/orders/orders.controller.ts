@@ -3,6 +3,7 @@ import { ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/
 import { OrdersService } from './orders.service';
 import { PlaceOrderDto } from './dto/place-order.dto';
 import { GetTradeHistoryDto } from './dto/get-trade-history.dto';
+import { GetLedgerDto } from './dto/get-ledger.dto';
 import { Roles } from '../user-auth/roles.decorator';
 import { UserRole } from '../user-auth/dto/create-user.dto';
 
@@ -51,12 +52,34 @@ export class OrdersController {
     return this.ordersService.getPositions();
   }
 
+  @Delete('positions')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Square off all active open positions and cancel open day orders on Dhan (Admin only)',
+  })
+  @ApiResponse({ status: 200, description: 'All open positions exited and pending orders cancelled' })
+  @ApiResponse({ status: 403, description: 'Forbidden - only admin users can square off positions' })
+  @ApiResponse({ status: 502, description: 'Dhan API failure' })
+  async squareOffAllPositions() {
+    return this.ordersService.squareOffAllPositions();
+  }
+
   @Get('funds')
   @ApiOperation({ summary: 'Get live Dhan account funds and available balance' })
   @ApiResponse({ status: 200, description: 'Account funds and available margin balance' })
   @ApiResponse({ status: 502, description: 'Dhan API failure' })
   async getFunds() {
     return this.ordersService.getFunds();
+  }
+
+  @Get('ledger')
+  @ApiOperation({
+    summary: 'Get Dhan account financial ledger statement (pay-ins, payouts, bills, DP/interest charges)',
+  })
+  @ApiResponse({ status: 200, description: 'Account ledger entries and cash-flow summary' })
+  @ApiResponse({ status: 502, description: 'Dhan API failure' })
+  async getLedgerReport(@Query() query: GetLedgerDto) {
+    return this.ordersService.getLedgerReport(query);
   }
 
   @Get('trades/history')

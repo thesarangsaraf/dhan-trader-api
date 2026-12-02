@@ -78,6 +78,26 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
       ok: true,
       data: { orderId, orderStatus: 'CANCELLED' },
     }),
+    exitAllPositions: async () => ({
+      ok: true,
+      data: { status: 'SUCCESS', message: 'All open positions exited successfully' },
+    }),
+    getLedgerReport: async () => ({
+      ok: true,
+      data: [
+        {
+          dhanClientId: '1106885516',
+          narration: 'DP Charges for Equity Sale',
+          voucherdate: '2026-05-12',
+          exchange: 'NSE',
+          voucherdesc: 'DP Charge',
+          vouchernumber: 'DP-003',
+          debit: 15.93,
+          credit: 0,
+          runbal: 150704.07,
+        },
+      ],
+    }),
     getTradeHistory: async (fromDate: string, toDate: string, page = 0) => ({
       ok: true,
       data: [
@@ -963,6 +983,21 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     assert.strictEqual(res.status, 200);
     assert.ok(Array.isArray(res.body.positions));
     assert.strictEqual(typeof res.body.summary.netPnL, 'number');
+  });
+
+  await t.test('DELETE /api/positions squares off all open positions', async () => {
+    const res = await makeMockRequest('DELETE', '/api/positions');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.success, true);
+    assert.strictEqual(res.body.status, 'SUCCESS');
+  });
+
+  await t.test('GET /api/ledger returns Dhan account ledger summary and entries', async () => {
+    const res = await makeMockRequest('GET', '/api/ledger?financialYear=2026-2027');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.financialYear, '2026-2027');
+    assert.strictEqual(res.body.entries.length, 1);
+    assert.strictEqual(res.body.summary.totalAccountCharges, 15.93);
   });
 
   await t.test('GET /api/funds returns available balance and funds from Dhan API', async () => {

@@ -13,6 +13,7 @@ import { FirestoreModule } from './firestore/firestore.module';
 import { UserAuthModule } from './user-auth/user-auth.module';
 import { WebhooksModule } from './webhooks/webhooks.module';
 import { HistoricalDataModule } from './historical-data/historical-data.module';
+import { LiquiditySweepModule } from './liquidity-sweep/liquidity-sweep.module';
 import { UserAuthGuard } from './user-auth/user-auth.guard';
 import { RolesGuard } from './user-auth/roles.guard';
 
@@ -30,6 +31,7 @@ import { RolesGuard } from './user-auth/roles.guard';
     UserAuthModule,
     WebhooksModule,
     HistoricalDataModule,
+    LiquiditySweepModule,
   ],
   controllers: [AppController],
   providers: [
