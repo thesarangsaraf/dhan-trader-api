@@ -1,16 +1,26 @@
-import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
-import { ConfigService } from '../config/config.service';
-import { FirestoreService, TradedInstrumentRecord } from '../firestore/firestore.service';
-import { InstrumentsService } from '../instruments/instruments.service';
-import { TelegramService } from '../telegram/telegram.service';
-import { CandleData, YahooFinanceService } from '../yahoo/yahoo.service';
-import { CloudSchedulerService, SchedulerJobStatus } from './cloud-scheduler.service';
-import { LiquiditySweepSide, LiquiditySweepWebhookDto } from './dto/liquidity-sweep.dto';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  HistoricalCandle,
+  HistoricalDataService,
+  HistoricalIndexKey,
+} from '../historical-data/historical-data.service';
+import {
+  LiquiditySweepSide,
+  RunHistoricalSweepTestDto,
+  SweepDirectionFilter,
+  SweepReferenceMode,
+} from './dto/liquidity-sweep.dto';
 
-export type LiquiditySweepStatus = 'MONITORING' | 'NOTIFIED' | 'EXPIRED_3PM' | 'CANCELLED';
+export type HistoricalSweepOutcomeStatus =
+  | 'STOP_LOSS_HIT'
+  | 'EOD_EXIT'
+  | 'NO_RETEST'
+  | 'EXPIRED_CUTOFF';
+
+export type HistoricalSweepExitReason = 'STOP_LOSS' | 'EOD_CLOSE';
 
 export interface CandleSnapshot {
-  time: number;
+  epoch: number;
   timeIst: string;
   open: number;
   high: number;
@@ -20,831 +30,797 @@ export interface CandleSnapshot {
   isRed: boolean;
 }
 
-export interface LiquiditySweepWatch {
+export interface HistoricalSweepSetup {
   id: string;
   dateIst: string;
-  instrument: string;
-  displayName: string;
-  yahooSymbol: string;
-  securityId: string;
+  index: HistoricalIndexKey;
+  symbol: string;
   side: LiquiditySweepSide;
-  sideSource: 'URL' | 'PAYLOAD' | 'AUTO_YAHOO_DAY_EXTREME';
-  sweptLevel: number | null;
-  spotPriceAtTrigger: number | null;
-  dayHighAtTrigger: number | null;
-  dayLowAtTrigger: number | null;
-  status: LiquiditySweepStatus;
-  triggeredAt: string;
-  triggeredAtIst: string;
-  triggeredAtEpoch: number;
-  triggerCandleStartEpoch: number;
-  lastCheckedAt?: string | null;
-  lastEvaluatedCandle?: CandleSnapshot | null;
-  reversalCandle?: CandleSnapshot | null;
-  notifiedAt?: string | null;
-  expiredAt?: string | null;
-  cancelledAt?: string | null;
-  checksCount: number;
-  schedulerJobName: string;
-  schedulerSyncResult?: {
-    success: boolean;
-    created?: boolean;
-    alreadyExisted?: boolean;
-    error?: string;
-  } | null;
-  source: 'DHAN_WEBHOOK' | 'SIMULATION';
-  rawWebhookMeta?: Record<string, any> | null;
+  referenceMode: SweepReferenceMode;
+  referenceDateIst: string | null;
+  referenceLevel: number;
+  sweepCandle: CandleSnapshot;
+  orderBlockCandle: CandleSnapshot | null;
+  impulseCandle: CandleSnapshot | null;
+  entryCandle: CandleSnapshot | null;
+  exitCandle: CandleSnapshot | null;
+  status: HistoricalSweepOutcomeStatus;
+  exitReason: HistoricalSweepExitReason | null;
+  entryPrice: number | null;
+  stopLossPrice: number | null;
+  exitPrice: number | null;
+  entryDateIst: string | null;
+  eodClosePrice: number | null;
+  pnlPts: number | null;
+  maxFavorableMovePts: number | null;
+  maxAdverseMovePts: number | null;
+  isWin: boolean | null;
 }
 
-export interface IstClock {
-  dateStr: string;
-  hour: number;
-  minute: number;
-  second: number;
-  epochSec: number;
-  isoIst: string;
-  formattedIst: string;
+export interface HistoricalSweepBacktestSummary {
+  totalDaysEvaluated: number;
+  totalCandlesAnalyzed: number;
+  totalSweepsTriggered: number;
+  impulsesConfirmed: number;
+  entriesFilled: number;
+  stopLossHits: number;
+  eodExits: number;
+  noRetestCount: number;
+  expiredAtCutoff: number;
+  buySetups: number;
+  sellSetups: number;
+  winCount: number;
+  winRatePct: number;
+  totalPnlPts: number;
+  avgMaxFavorablePts: number;
+  avgMaxAdversePts: number;
 }
 
-const COLLECTION_NAME = 'liquidity_sweeps';
-
-function escapeHtml(text: unknown): string {
-  if (text === null || text === undefined) return '';
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+export interface AvailableHistoricalDataset {
+  index: HistoricalIndexKey;
+  symbol: string;
+  storedInFirestore: boolean;
+  totalCandles: number;
+  firstMonth: string | null;
+  lastMonth: string | null;
+  months: string[];
+  updatedAt: string | null;
 }
 
-function formatNumberInr(val: number): string {
-  if (!Number.isFinite(val)) return '0.00';
-  return val.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export interface HistoricalSweepBacktestResponse {
+  success: boolean;
+  index: HistoricalIndexKey;
+  symbol: string;
+  mode: SweepReferenceMode;
+  sideFilter: SweepDirectionFilter;
+  cutoffTimeIst: string;
+  maxRetestDays: number;
+  stopLossPts: number;
+  maxSweepDistancePts: number;
+  fromMonth: string | null;
+  toMonth: string | null;
+  fromDate: string | null;
+  toDate: string | null;
+  customLevel: number | null;
+  monthsRead: string[];
+  summary: HistoricalSweepBacktestSummary;
+  setups: HistoricalSweepSetup[];
+}
+
+interface TradingDayGroup {
+  dateIst: string;
+  candles: HistoricalCandle[];
+  dayHigh: number;
+  dayLow: number;
+}
+
+function roundPts(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function shiftMonth(monthStr: string, delta: number): string {
+  const [yearStr, mStr] = monthStr.split('-');
+  const totalMonths = Number.parseInt(yearStr, 10) * 12 + (Number.parseInt(mStr, 10) - 1) + delta;
+  const year = Math.floor(totalMonths / 12);
+  const month = (totalMonths % 12) + 1;
+  return `${year}-${String(month).padStart(2, '0')}`;
 }
 
 @Injectable()
 export class LiquiditySweepService {
-  private readonly logger = new Logger(LiquiditySweepService.name);
-  private readonly memoryStore = new Map<string, LiquiditySweepWatch>();
-
-  constructor(
-    private readonly yahooService: YahooFinanceService,
-    private readonly instrumentsService: InstrumentsService,
-    private readonly telegramService: TelegramService,
-    private readonly cloudSchedulerService: CloudSchedulerService,
-    @Optional() private readonly firestoreService?: FirestoreService,
-    @Optional() private readonly config?: ConfigService,
-  ) {}
+  constructor(private readonly historicalDataService: HistoricalDataService) {}
 
   /**
-   * Compute IST clock components deterministically for any Date/epoch.
+   * Report stored historical 5-minute datasets available for sweep backtesting.
    */
-  public getIstClock(now: Date = new Date()): IstClock {
-    const epochMs = now.getTime();
-    const epochSec = Math.floor(epochMs / 1000);
-    // Asia/Kolkata is strictly UTC+05:30 (no DST)
-    const istMs = epochMs + 330 * 60 * 1000;
-    const istDate = new Date(istMs);
+  async getAvailableDatasets(): Promise<{
+    success: boolean;
+    datasets: AvailableHistoricalDataset[];
+  }> {
+    const keys: HistoricalIndexKey[] = ['NIFTY50', 'BANKNIFTY'];
+    const statuses = await Promise.all(keys.map((k) => this.historicalDataService.getStatus(k)));
 
-    const year = istDate.getUTCFullYear();
-    const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(istDate.getUTCDate()).padStart(2, '0');
-    const hour = istDate.getUTCHours();
-    const minute = istDate.getUTCMinutes();
-    const second = istDate.getUTCSeconds();
+    const datasets: AvailableHistoricalDataset[] = keys.map((key, idx) => {
+      const cfg = HistoricalDataService.getIndexConfig(key);
+      const st = statuses[idx];
+      return {
+        index: key,
+        symbol: cfg.symbol,
+        storedInFirestore: st.storedInFirestore,
+        totalCandles: st.metadata?.totalCandles ?? 0,
+        firstMonth: st.metadata?.firstMonth ?? null,
+        lastMonth: st.metadata?.lastMonth ?? null,
+        months: st.metadata?.months ?? [],
+        updatedAt: st.metadata?.updatedAt ?? null,
+      };
+    });
 
-    const dateStr = `${year}-${month}-${day}`;
-    const hh = String(hour).padStart(2, '0');
-    const mm = String(minute).padStart(2, '0');
-    const ss = String(second).padStart(2, '0');
+    return { success: true, datasets };
+  }
+
+  /**
+   * Run a historical liquidity sweep + Order Block pullback backtest with fixed stop loss:
+   * 1. Detect sweep of reference level (PDH/PDL from yesterday D-1 or unswept day-before-yesterday D-2, or custom level) before IST cutoff.
+   * 2. Detect impulse candle breaking the last opposite candle (Order Block) high (BUY) or low (SELL).
+   * 3. Wait for price pullback/retest to OB.high (BUY) or OB.low (SELL) as the entry price.
+   * 4. Simulate bar-by-bar fixed Stop Loss (default 12 pts) through EOD on the entry day.
+   */
+  async runHistoricalBacktest(dto: RunHistoricalSweepTestDto): Promise<HistoricalSweepBacktestResponse> {
+    const indexKey = dto.index as unknown as HistoricalIndexKey;
+    const mode = dto.mode ?? SweepReferenceMode.PDH_PDL;
+    const sideFilter = dto.side ?? SweepDirectionFilter.BOTH;
+    const cutoffTimeIst = dto.cutoffTimeIst || '15:00';
+    const maxRetestDays = dto.maxRetestDays ?? 5;
+    const stopLossPts = dto.stopLossPts ?? 12;
+    const defaultMaxSweep = indexKey === 'BANKNIFTY' ? 100 : 40;
+    const maxSweepDistancePts =
+      dto.maxSweepDistancePts !== undefined ? Number(dto.maxSweepDistancePts) : defaultMaxSweep;
+
+    if (mode === SweepReferenceMode.CUSTOM_LEVEL && (!dto.customLevel || dto.customLevel <= 0)) {
+      throw new BadRequestException('customLevel must be a positive number when mode is CUSTOM_LEVEL');
+    }
+
+    const fromDate = dto.fromDate || null;
+    const toDate = dto.toDate || null;
+    if (fromDate && toDate && fromDate > toDate) {
+      throw new BadRequestException('fromDate must be on or before toDate');
+    }
+
+    let requestedFromMonth = fromDate ? fromDate.slice(0, 7) : dto.fromMonth || null;
+    let requestedToMonth = toDate ? toDate.slice(0, 7) : dto.toMonth || null;
+    if (requestedFromMonth && requestedToMonth && requestedFromMonth > requestedToMonth) {
+      throw new BadRequestException('fromMonth must be on or before toMonth');
+    }
+
+    // When no range is passed, align to up to 12 full calendar months so the earliest day is never sliced mid-session.
+    if (!requestedFromMonth && !requestedToMonth) {
+      const status = await this.historicalDataService.getStatus(indexKey);
+      const months = status.metadata?.months || [];
+      if (months.length > 0) {
+        const startIdx = Math.max(0, months.length - 12);
+        requestedFromMonth = months[startIdx];
+        requestedToMonth = months[months.length - 1];
+      }
+    }
+
+    const fetchFromMonth =
+      requestedFromMonth && mode === SweepReferenceMode.PDH_PDL
+        ? shiftMonth(requestedFromMonth, -1)
+        : requestedFromMonth || undefined;
+    const fetchToMonth =
+      requestedToMonth && maxRetestDays > 0
+        ? shiftMonth(requestedToMonth, 1)
+        : requestedToMonth || undefined;
+
+    const candlesRes = await this.historicalDataService.getFiveMinCandles(indexKey, {
+      fromMonth: fetchFromMonth,
+      toMonth: fetchToMonth,
+      limit: 20000,
+    });
+
+    if (!candlesRes.candles || candlesRes.candles.length === 0) {
+      throw new NotFoundException(
+        `No historical 5m candles found in Firestore for ${indexKey}. Please sync historical data first.`,
+      );
+    }
+
+    const dayGroups = this.groupCandlesByDay(candlesRes.candles, candlesRes.candles.length >= 20000);
+    const sidesToCheck: LiquiditySweepSide[] =
+      sideFilter === SweepDirectionFilter.BOTH
+        ? [LiquiditySweepSide.BUY, LiquiditySweepSide.SELL]
+        : [sideFilter as unknown as LiquiditySweepSide];
+
+    const setups: HistoricalSweepSetup[] = [];
+    let totalDaysEvaluated = 0;
+    let totalCandlesAnalyzed = 0;
+
+    for (let i = 0; i < dayGroups.length; i++) {
+      const day = dayGroups[i];
+      if (!this.isDateInRequestedRange(day.dateIst, fromDate, toDate, requestedFromMonth, requestedToMonth)) {
+        continue;
+      }
+
+      const prevDay = i > 0 ? dayGroups[i - 1] : null;
+      if (mode === SweepReferenceMode.PDH_PDL && !prevDay) {
+        continue;
+      }
+
+      totalDaysEvaluated += 1;
+      totalCandlesAnalyzed += day.candles.length;
+
+      for (const side of sidesToCheck) {
+        const candidates = this.buildReferenceCandidates(
+          dayGroups,
+          i,
+          side,
+          mode,
+          dto.customLevel,
+        );
+
+        const daySideSetups: HistoricalSweepSetup[] = [];
+        for (const candidate of candidates) {
+          const setup = this.evaluateDaySide({
+            indexKey,
+            symbol: candlesRes.symbol,
+            dayGroups,
+            dayIndex: i,
+            side,
+            mode,
+            referenceLevel: candidate.referenceLevel,
+            referenceDateIst: candidate.referenceDateIst,
+            idSuffix: candidate.idSuffix,
+            cutoffTimeIst,
+            maxRetestDays,
+            stopLossPts,
+            maxSweepDistancePts,
+          });
+
+          if (!setup) continue;
+
+          const isDuplicateTrigger = daySideSetups.some(
+            (existing) =>
+              existing.sweepCandle.epoch === setup.sweepCandle.epoch &&
+              (existing.orderBlockCandle?.epoch ?? null) === (setup.orderBlockCandle?.epoch ?? null),
+          );
+          if (!isDuplicateTrigger) {
+            daySideSetups.push(setup);
+            setups.push(setup);
+          }
+        }
+      }
+    }
 
     return {
-      dateStr,
-      hour,
-      minute,
-      second,
-      epochSec,
-      isoIst: `${dateStr}T${hh}:${mm}:${ss}+05:30`,
-      formattedIst: `${hh}:${mm}:${ss} IST`,
+      success: true,
+      index: indexKey,
+      symbol: candlesRes.symbol,
+      mode,
+      sideFilter,
+      cutoffTimeIst,
+      maxRetestDays,
+      stopLossPts,
+      maxSweepDistancePts,
+      fromMonth: requestedFromMonth,
+      toMonth: requestedToMonth,
+      fromDate,
+      toDate,
+      customLevel: mode === SweepReferenceMode.CUSTOM_LEVEL ? Number(dto.customLevel) : null,
+      monthsRead: candlesRes.monthsRead,
+      summary: this.buildSummary(totalDaysEvaluated, totalCandlesAnalyzed, setups),
+      setups,
     };
   }
 
-  public formatCandleTimeIst(epochSec: number): string {
-    return new Date(epochSec * 1000).toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    });
+  private groupCandlesByDay(candles: HistoricalCandle[], dropPotentiallyTruncatedFirstDay: boolean): TradingDayGroup[] {
+    const sorted = [...candles].sort((a, b) => a.epoch - b.epoch);
+    const byDate = new Map<string, HistoricalCandle[]>();
+
+    for (const c of sorted) {
+      const dateIst = c.timestampIST.slice(0, 10);
+      const list = byDate.get(dateIst);
+      if (list) {
+        list.push(c);
+      } else {
+        byDate.set(dateIst, [c]);
+      }
+    }
+
+    const groups: TradingDayGroup[] = [];
+    for (const [dateIst, list] of byDate.entries()) {
+      let dayHigh = -Infinity;
+      let dayLow = Infinity;
+      for (const c of list) {
+        if (c.high > dayHigh) dayHigh = c.high;
+        if (c.low < dayLow) dayLow = c.low;
+      }
+      groups.push({ dateIst, candles: list, dayHigh, dayLow });
+    }
+
+    groups.sort((a, b) => a.dateIst.localeCompare(b.dateIst));
+
+    if (
+      dropPotentiallyTruncatedFirstDay &&
+      groups.length > 1 &&
+      groups[0].candles[0]?.timestampIST.slice(11, 16) > '09:30'
+    ) {
+      groups.shift();
+    }
+
+    return groups;
   }
 
-  public isAtOrAfterCutoff(clock: IstClock): boolean {
-    return clock.hour > 15 || (clock.hour === 15 && clock.minute >= 0);
+  private isDateInRequestedRange(
+    dateIst: string,
+    fromDate: string | null,
+    toDate: string | null,
+    fromMonth: string | null,
+    toMonth: string | null,
+  ): boolean {
+    if (fromDate && dateIst < fromDate) return false;
+    if (toDate && dateIst > toDate) return false;
+    const month = dateIst.slice(0, 7);
+    if (!fromDate && fromMonth && month < fromMonth) return false;
+    if (!toDate && toMonth && month > toMonth) return false;
+    return true;
   }
 
-  private toCandleSnapshot(c: CandleData): CandleSnapshot {
+  private isCandleBeforeCutoff(candle: HistoricalCandle, cutoffTimeIst: string): boolean {
+    const closeIstHHMM = HistoricalDataService.epochToIstString(candle.epoch + 300).slice(11, 16);
+    return closeIstHHMM <= cutoffTimeIst;
+  }
+
+  private findOrderBlockAndImpulse(
+    candles: HistoricalCandle[],
+    sweepIdx: number,
+    side: LiquiditySweepSide,
+    referenceLevel: number,
+    maxSweepDistancePts: number,
+    cutoffTimeIst: string,
+  ): { obIdx: number; impulseIdx: number; breakoutExceeded: boolean } {
+    const isOpposite = (c: HistoricalCandle) =>
+      side === LiquiditySweepSide.BUY ? c.close < c.open : c.close > c.open;
+    const isImpulseColor = (c: HistoricalCandle) =>
+      side === LiquiditySweepSide.BUY ? c.close > c.open : c.close < c.open;
+
+    let lastOppositeIdx = sweepIdx > 0 && isOpposite(candles[sweepIdx - 1]) ? sweepIdx - 1 : -1;
+
+    for (let k = sweepIdx; k < candles.length; k++) {
+      const c = candles[k];
+      if (!this.isCandleBeforeCutoff(c, cutoffTimeIst)) break;
+
+      if (maxSweepDistancePts > 0) {
+        const excursion =
+          side === LiquiditySweepSide.BUY ? referenceLevel - c.low : c.high - referenceLevel;
+        if (excursion > maxSweepDistancePts) {
+          return { obIdx: -1, impulseIdx: -1, breakoutExceeded: true };
+        }
+      }
+
+      if (isOpposite(c)) {
+        lastOppositeIdx = k;
+        continue;
+      }
+
+      if (isImpulseColor(c) && lastOppositeIdx !== -1) {
+        const ob = candles[lastOppositeIdx];
+        const brokeOb = side === LiquiditySweepSide.BUY ? c.close > ob.high : c.close < ob.low;
+        if (brokeOb) {
+          return { obIdx: lastOppositeIdx, impulseIdx: k, breakoutExceeded: false };
+        }
+      }
+    }
+
+    return { obIdx: -1, impulseIdx: -1, breakoutExceeded: false };
+  }
+
+  private findPullbackEntry(params: {
+    dayGroups: TradingDayGroup[];
+    startDayIndex: number;
+    impulseIdx: number;
+    side: LiquiditySweepSide;
+    entryLevel: number;
+    obInvalidationLevel: number;
+    cutoffTimeIst: string;
+    maxRetestDays: number;
+  }): { entryDayIndex: number; entryCandleIdx: number } | null {
+    const {
+      dayGroups,
+      startDayIndex,
+      impulseIdx,
+      side,
+      entryLevel,
+      obInvalidationLevel,
+      cutoffTimeIst,
+      maxRetestDays,
+    } = params;
+
+    const lastDayIndex = Math.min(dayGroups.length - 1, startDayIndex + maxRetestDays);
+
+    for (let d = startDayIndex; d <= lastDayIndex; d++) {
+      const dayCandles = dayGroups[d].candles;
+      const startCandleIdx = d === startDayIndex ? impulseIdx + 1 : 0;
+
+      for (let m = startCandleIdx; m < dayCandles.length; m++) {
+        const c = dayCandles[m];
+        if (!this.isCandleBeforeCutoff(c, cutoffTimeIst)) break;
+
+        const gappedPastOb =
+          side === LiquiditySweepSide.BUY ? c.open < obInvalidationLevel : c.open > obInvalidationLevel;
+        if (gappedPastOb) {
+          return null;
+        }
+
+        const touchedEntry = side === LiquiditySweepSide.BUY ? c.low <= entryLevel : c.high >= entryLevel;
+        if (touchedEntry) {
+          return { entryDayIndex: d, entryCandleIdx: m };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private simulateTradeOutcome(params: {
+    entryDayCandles: HistoricalCandle[];
+    entryCandleIdx: number;
+    side: LiquiditySweepSide;
+    entryPrice: number;
+    stopLossPrice: number | null;
+    stopLossPts: number;
+  }): {
+    status: 'STOP_LOSS_HIT' | 'EOD_EXIT';
+    exitReason: HistoricalSweepExitReason;
+    exitCandle: HistoricalCandle;
+    exitPrice: number;
+    eodClosePrice: number;
+    pnlPts: number;
+    maxFavorableMovePts: number;
+    maxAdverseMovePts: number;
+  } {
+    const { entryDayCandles, entryCandleIdx, side, entryPrice, stopLossPrice, stopLossPts } = params;
+    const isBuy = side === LiquiditySweepSide.BUY;
+    const entryCandle = entryDayCandles[entryCandleIdx];
+    const eodCandle = entryDayCandles[entryDayCandles.length - 1];
+    const eodClosePrice = eodCandle.close;
+
+    const checkStopHit = (bar: HistoricalCandle): number | null => {
+      if (stopLossPrice === null || stopLossPts <= 0) return null;
+      const gappedPastSl = isBuy ? bar.open <= stopLossPrice : bar.open >= stopLossPrice;
+      if (gappedPastSl) {
+        return bar.open;
+      }
+      const touchedSl = isBuy ? bar.low <= stopLossPrice : bar.high >= stopLossPrice;
+      return touchedSl ? stopLossPrice : null;
+    };
+
+    let maxFav = 0;
+    let maxAdv = 0;
+
+    // 1. Evaluate entry bar: only adverse movement past entryPrice is guaranteed post-fill.
+    const entrySlExit = checkStopHit(entryCandle);
+    if (entrySlExit !== null) {
+      const slLoss = Math.max(0, isBuy ? entryPrice - entrySlExit : entrySlExit - entryPrice);
+      return {
+        status: 'STOP_LOSS_HIT',
+        exitReason: 'STOP_LOSS',
+        exitCandle: entryCandle,
+        exitPrice: roundPts(entrySlExit),
+        eodClosePrice: roundPts(eodClosePrice),
+        pnlPts: roundPts(isBuy ? entrySlExit - entryPrice : entryPrice - entrySlExit),
+        maxFavorableMovePts: 0,
+        maxAdverseMovePts: roundPts(slLoss),
+      };
+    }
+
+    maxAdv = Math.max(0, isBuy ? entryPrice - entryCandle.low : entryCandle.high - entryPrice);
+
+    // 2. Evaluate subsequent 5m bars on the entry day until SL or EOD close.
+    for (let m = entryCandleIdx + 1; m < entryDayCandles.length; m++) {
+      const bar = entryDayCandles[m];
+      const slExit = checkStopHit(bar);
+      if (slExit !== null) {
+        const slLoss = Math.max(0, isBuy ? entryPrice - slExit : slExit - entryPrice);
+        return {
+          status: 'STOP_LOSS_HIT',
+          exitReason: 'STOP_LOSS',
+          exitCandle: bar,
+          exitPrice: roundPts(slExit),
+          eodClosePrice: roundPts(eodClosePrice),
+          pnlPts: roundPts(isBuy ? slExit - entryPrice : entryPrice - slExit),
+          maxFavorableMovePts: roundPts(maxFav),
+          maxAdverseMovePts: roundPts(Math.max(maxAdv, slLoss)),
+        };
+      }
+
+      const fav = isBuy ? bar.high - entryPrice : entryPrice - bar.low;
+      const adv = isBuy ? entryPrice - bar.low : bar.high - entryPrice;
+      if (fav > maxFav) maxFav = fav;
+      if (adv > maxAdv) maxAdv = adv;
+    }
+
+    const eodPnl = isBuy ? eodClosePrice - entryPrice : entryPrice - eodClosePrice;
     return {
-      time: c.time,
-      timeIst: this.formatCandleTimeIst(c.time),
-      open: c.open,
-      high: c.high,
-      low: c.low,
-      close: c.close,
+      status: 'EOD_EXIT',
+      exitReason: 'EOD_CLOSE',
+      exitCandle: eodCandle,
+      exitPrice: roundPts(eodClosePrice),
+      eodClosePrice: roundPts(eodClosePrice),
+      pnlPts: roundPts(eodPnl),
+      maxFavorableMovePts: roundPts(maxFav),
+      maxAdverseMovePts: roundPts(maxAdv),
+    };
+  }
+
+  private buildReferenceCandidates(
+    dayGroups: TradingDayGroup[],
+    dayIndex: number,
+    side: LiquiditySweepSide,
+    mode: SweepReferenceMode,
+    customLevel?: number,
+  ): Array<{ referenceLevel: number; referenceDateIst: string | null; idSuffix: string }> {
+    if (mode === SweepReferenceMode.CUSTOM_LEVEL) {
+      return [
+        {
+          referenceLevel: Number(customLevel),
+          referenceDateIst: null,
+          idSuffix: '',
+        },
+      ];
+    }
+
+    const prevDay = dayGroups[dayIndex - 1];
+    const dayBeforePrev = dayIndex > 1 ? dayGroups[dayIndex - 2] : null;
+    const isBuy = side === LiquiditySweepSide.BUY;
+
+    const candidates: Array<{ referenceLevel: number; referenceDateIst: string | null; idSuffix: string }> = [
+      {
+        referenceLevel: isBuy ? prevDay.dayLow : prevDay.dayHigh,
+        referenceDateIst: prevDay.dateIst,
+        idSuffix: '',
+      },
+    ];
+
+    // Also include day-before-yesterday (D-2) if yesterday (D-1) did not already sweep that extreme.
+    if (dayBeforePrev) {
+      const isDayBeforeUnswept = isBuy
+        ? dayBeforePrev.dayLow < prevDay.dayLow
+        : dayBeforePrev.dayHigh > prevDay.dayHigh;
+      if (isDayBeforeUnswept) {
+        candidates.push({
+          referenceLevel: isBuy ? dayBeforePrev.dayLow : dayBeforePrev.dayHigh,
+          referenceDateIst: dayBeforePrev.dateIst,
+          idSuffix: '-D2',
+        });
+      }
+    }
+
+    return candidates;
+  }
+
+  private evaluateDaySide(params: {
+    indexKey: HistoricalIndexKey;
+    symbol: string;
+    dayGroups: TradingDayGroup[];
+    dayIndex: number;
+    side: LiquiditySweepSide;
+    mode: SweepReferenceMode;
+    referenceLevel: number;
+    referenceDateIst: string | null;
+    idSuffix?: string;
+    cutoffTimeIst: string;
+    maxRetestDays: number;
+    stopLossPts: number;
+    maxSweepDistancePts: number;
+  }): HistoricalSweepSetup | null {
+    const {
+      indexKey,
+      symbol,
+      dayGroups,
+      dayIndex,
+      side,
+      mode,
+      referenceLevel,
+      referenceDateIst,
+      idSuffix = '',
+      cutoffTimeIst,
+      maxRetestDays,
+      stopLossPts,
+      maxSweepDistancePts,
+    } = params;
+    const day = dayGroups[dayIndex];
+
+    const sweepIdx = day.candles.findIndex((c) => {
+      if (!this.isCandleBeforeCutoff(c, cutoffTimeIst)) return false;
+      return side === LiquiditySweepSide.BUY ? c.low < referenceLevel : c.high > referenceLevel;
+    });
+
+    if (sweepIdx === -1) {
+      return null;
+    }
+
+    const sweepCandle = day.candles[sweepIdx];
+    const baseId = `HIST-${day.dateIst.replace(/-/g, '')}-${indexKey}-${side}${idSuffix}`;
+    const obMatch = this.findOrderBlockAndImpulse(
+      day.candles,
+      sweepIdx,
+      side,
+      referenceLevel,
+      maxSweepDistancePts,
+      cutoffTimeIst,
+    );
+
+    if (obMatch.breakoutExceeded) {
+      // Price travelled past maxSweepDistancePts without reversing -> breakout, not a sweep.
+      return null;
+    }
+
+    if (obMatch.obIdx === -1) {
+      return {
+        id: baseId,
+        dateIst: day.dateIst,
+        index: indexKey,
+        symbol,
+        side,
+        referenceMode: mode,
+        referenceDateIst,
+        referenceLevel: roundPts(referenceLevel),
+        sweepCandle: this.toSnapshot(sweepCandle),
+        orderBlockCandle: null,
+        impulseCandle: null,
+        entryCandle: null,
+        exitCandle: null,
+        status: 'EXPIRED_CUTOFF',
+        exitReason: null,
+        entryPrice: null,
+        stopLossPrice: null,
+        exitPrice: null,
+        entryDateIst: null,
+        eodClosePrice: null,
+        pnlPts: null,
+        maxFavorableMovePts: null,
+        maxAdverseMovePts: null,
+        isWin: null,
+      };
+    }
+
+    const obCandle = day.candles[obMatch.obIdx];
+    const impulseCandle = day.candles[obMatch.impulseIdx];
+    const entryPrice = side === LiquiditySweepSide.BUY ? obCandle.high : obCandle.low;
+    const stopLossPrice =
+      stopLossPts > 0
+        ? roundPts(side === LiquiditySweepSide.BUY ? entryPrice - stopLossPts : entryPrice + stopLossPts)
+        : null;
+    const obInvalidationLevel = side === LiquiditySweepSide.BUY ? obCandle.low : obCandle.high;
+
+    const retest = this.findPullbackEntry({
+      dayGroups,
+      startDayIndex: dayIndex,
+      impulseIdx: obMatch.impulseIdx,
+      side,
+      entryLevel: entryPrice,
+      obInvalidationLevel,
+      cutoffTimeIst,
+      maxRetestDays,
+    });
+
+    if (!retest) {
+      return {
+        id: baseId,
+        dateIst: day.dateIst,
+        index: indexKey,
+        symbol,
+        side,
+        referenceMode: mode,
+        referenceDateIst,
+        referenceLevel: roundPts(referenceLevel),
+        sweepCandle: this.toSnapshot(sweepCandle),
+        orderBlockCandle: this.toSnapshot(obCandle),
+        impulseCandle: this.toSnapshot(impulseCandle),
+        entryCandle: null,
+        exitCandle: null,
+        status: 'NO_RETEST',
+        exitReason: null,
+        entryPrice: roundPts(entryPrice),
+        stopLossPrice,
+        exitPrice: null,
+        entryDateIst: null,
+        eodClosePrice: null,
+        pnlPts: null,
+        maxFavorableMovePts: null,
+        maxAdverseMovePts: null,
+        isWin: null,
+      };
+    }
+
+    const entryDay = dayGroups[retest.entryDayIndex];
+    const entryCandle = entryDay.candles[retest.entryCandleIdx];
+    const outcome = this.simulateTradeOutcome({
+      entryDayCandles: entryDay.candles,
+      entryCandleIdx: retest.entryCandleIdx,
+      side,
+      entryPrice,
+      stopLossPrice,
+      stopLossPts,
+    });
+
+    return {
+      id: baseId,
+      dateIst: day.dateIst,
+      index: indexKey,
+      symbol,
+      side,
+      referenceMode: mode,
+      referenceDateIst,
+      referenceLevel: roundPts(referenceLevel),
+      sweepCandle: this.toSnapshot(sweepCandle),
+      orderBlockCandle: this.toSnapshot(obCandle),
+      impulseCandle: this.toSnapshot(impulseCandle),
+      entryCandle: this.toSnapshot(entryCandle),
+      exitCandle: this.toSnapshot(outcome.exitCandle),
+      status: outcome.status,
+      exitReason: outcome.exitReason,
+      entryPrice: roundPts(entryPrice),
+      stopLossPrice,
+      exitPrice: outcome.exitPrice,
+      entryDateIst: entryDay.dateIst,
+      eodClosePrice: outcome.eodClosePrice,
+      pnlPts: outcome.pnlPts,
+      maxFavorableMovePts: outcome.maxFavorableMovePts,
+      maxAdverseMovePts: outcome.maxAdverseMovePts,
+      isWin: outcome.pnlPts > 0,
+    };
+  }
+
+  private toSnapshot(c: HistoricalCandle): CandleSnapshot {
+    return {
+      epoch: c.epoch,
+      timeIst: `${c.timestampIST.slice(0, 10)} ${c.timestampIST.slice(11, 16)} IST`,
+      open: roundPts(c.open),
+      high: roundPts(c.high),
+      low: roundPts(c.low),
+      close: roundPts(c.close),
       isGreen: c.close > c.open,
       isRed: c.close < c.open,
     };
   }
 
-  private async getTradedMasterList(): Promise<TradedInstrumentRecord[]> {
-    const cfg = await this.instrumentsService.getTradedInstruments();
-    return cfg.instruments || [];
-  }
+  private buildSummary(
+    totalDaysEvaluated: number,
+    totalCandlesAnalyzed: number,
+    setups: HistoricalSweepSetup[],
+  ): HistoricalSweepBacktestSummary {
+    const filled = setups.filter((s) => s.status === 'STOP_LOSS_HIT' || s.status === 'EOD_EXIT');
+    const stopLossHits = setups.filter((s) => s.status === 'STOP_LOSS_HIT').length;
+    const eodExits = setups.filter((s) => s.status === 'EOD_EXIT').length;
+    const noRetestCount = setups.filter((s) => s.status === 'NO_RETEST').length;
+    const expiredAtCutoff = setups.filter((s) => s.status === 'EXPIRED_CUTOFF').length;
+    const impulsesConfirmed = filled.length + noRetestCount;
+    const buySetups = setups.filter((s) => s.side === LiquiditySweepSide.BUY).length;
+    const sellSetups = setups.filter((s) => s.side === LiquiditySweepSide.SELL).length;
+    const winCount = filled.filter((s) => s.isWin === true).length;
 
-  private matchMasterInstrument(
-    rawInput: string | undefined | null,
-    masterList: TradedInstrumentRecord[],
-  ): TradedInstrumentRecord | null {
-    if (!rawInput) return null;
-    const clean = String(rawInput).trim().toUpperCase();
-    if (!clean) return null;
-
-    // 1. Exact securityId, symbolName, underlyingSymbol, or displayName match
-    for (const item of masterList) {
-      if (
-        String(item.securityId).toUpperCase() === clean ||
-        item.symbolName.toUpperCase() === clean ||
-        item.underlyingSymbol.toUpperCase() === clean ||
-        item.displayName.toUpperCase() === clean
-      ) {
-        return item;
-      }
-    }
-
-    // 2. Normalize common spaced/alias names
-    const compact = clean.replace(/[^A-Z0-9]/g, '');
-    const aliases: Record<string, string> = {
-      NIFTY50: 'NIFTY',
-      NIFTY: 'NIFTY',
-      BANKNIFTY: 'BANKNIFTY',
-      NIFTYBANK: 'BANKNIFTY',
-      MIDCAPNIFTY: 'MIDCPNIFTY',
-      MIDCPNIFTY: 'MIDCPNIFTY',
-      NIFTYMIDCAPSELECT: 'MIDCPNIFTY',
-      SENSEX: 'SENSEX',
-      BSESENSEX: 'SENSEX',
-    };
-
-    const canonical = aliases[compact];
-    if (canonical) {
-      const found = masterList.find((m) => m.symbolName.toUpperCase() === canonical);
-      if (found) return found;
-    }
-
-    // 3. Substring matching against symbols/descriptions (e.g., "NIFTY 01 DEC 25600 CE")
-    if (clean.includes('BANKNIFTY') || clean.includes('BANK NIFTY')) {
-      return masterList.find((m) => m.symbolName.toUpperCase() === 'BANKNIFTY') || null;
-    }
-    if (clean.includes('MIDCP') || clean.includes('MIDCAP')) {
-      return masterList.find((m) => m.symbolName.toUpperCase() === 'MIDCPNIFTY') || null;
-    }
-    if (clean.includes('SENSEX')) {
-      return masterList.find((m) => m.symbolName.toUpperCase() === 'SENSEX') || null;
-    }
-    if (clean.includes('NIFTY')) {
-      return masterList.find((m) => m.symbolName.toUpperCase() === 'NIFTY') || null;
-    }
-
-    return null;
-  }
-
-  private parseExplicitSide(rawSide?: string | null): LiquiditySweepSide | null {
-    if (!rawSide) return null;
-    const up = String(rawSide).trim().toUpperCase();
-    if (up === 'BUY' || up === 'B' || up === 'LONG' || up === 'BULLISH' || up === 'LOW') {
-      return LiquiditySweepSide.BUY;
-    }
-    if (up === 'SELL' || up === 'S' || up === 'SHORT' || up === 'BEARISH' || up === 'HIGH') {
-      return LiquiditySweepSide.SELL;
-    }
-    return null;
-  }
-
-  /**
-   * Fetch intraday 5m candles for an instrument bypassing cache and compute day high/low + spot.
-   */
-  private async inspectIntradayMarket(symbol: string): Promise<{
-    yahooSymbol: string;
-    spot: number | null;
-    dayHigh: number | null;
-    dayLow: number | null;
-    candles: CandleData[];
-  }> {
-    const yahooSymbol = this.yahooService.mapToYahooSymbol(symbol) || symbol;
-    try {
-      const res = await this.yahooService.getCandles({
-        symbol,
-        interval: '5m',
-        range: '1d',
-        bypassCache: true,
-      });
-      const candles = res.candles || [];
-      let dayHigh: number | null = null;
-      let dayLow: number | null = null;
-      for (const c of candles) {
-        dayHigh = dayHigh === null ? c.high : Math.max(dayHigh, c.high);
-        dayLow = dayLow === null ? c.low : Math.min(dayLow, c.low);
-      }
-      return {
-        yahooSymbol: res.yahooSymbol || yahooSymbol,
-        spot: res.lastPrice || (candles.length > 0 ? candles[candles.length - 1].close : null),
-        dayHigh,
-        dayLow,
-        candles,
-      };
-    } catch {
-      return {
-        yahooSymbol,
-        spot: null,
-        dayHigh: null,
-        dayLow: null,
-        candles: [],
-      };
-    }
-  }
-
-  /**
-   * Auto-infer BUY (sweep low) vs SELL (sweep high) by comparing current price against today's Day High/Low.
-   */
-  private inferSideFromMarket(spot: number | null, dayHigh: number | null, dayLow: number | null): LiquiditySweepSide {
-    if (spot !== null && dayHigh !== null && dayLow !== null && dayHigh > dayLow) {
-      const distToLow = Math.abs(spot - dayLow);
-      const distToHigh = Math.abs(dayHigh - spot);
-      return distToLow <= distToHigh ? LiquiditySweepSide.BUY : LiquiditySweepSide.SELL;
-    }
-    return LiquiditySweepSide.BUY;
-  }
-
-  private async saveWatch(watch: LiquiditySweepWatch): Promise<void> {
-    this.memoryStore.set(watch.id, watch);
-    if (this.firestoreService && this.firestoreService.isReady()) {
-      await this.firestoreService.setDoc(COLLECTION_NAME, watch.id, watch, true);
-    }
-  }
-
-  public async getAllWatches(limit = 100): Promise<LiquiditySweepWatch[]> {
-    if (this.firestoreService && this.firestoreService.isReady()) {
-      const docs = await this.firestoreService.listDocuments(COLLECTION_NAME, limit);
-      const watches = docs.map((d) => ({ ...(d.data as LiquiditySweepWatch), id: d.id }));
-      for (const w of watches) {
-        this.memoryStore.set(w.id, w);
-      }
-      return watches.sort((a, b) => b.triggeredAtEpoch - a.triggeredAtEpoch);
-    }
-
-    return Array.from(this.memoryStore.values())
-      .sort((a, b) => b.triggeredAtEpoch - a.triggeredAtEpoch)
-      .slice(0, limit);
-  }
-
-  public async getWatchById(id: string): Promise<LiquiditySweepWatch | null> {
-    if (this.firestoreService && this.firestoreService.isReady()) {
-      const doc = await this.firestoreService.getDoc<LiquiditySweepWatch>(COLLECTION_NAME, id);
-      if (doc) {
-        const merged = { ...doc, id };
-        this.memoryStore.set(id, merged);
-        return merged;
-      }
-    }
-    return this.memoryStore.get(id) || null;
-  }
-
-  /**
-   * Handle an incoming Dhan webhook POST invocation.
-   * Holds ZERO prior state — creates watches strictly when Dhan calls this endpoint.
-   */
-  async handleIncomingWebhook(params: {
-    body?: LiquiditySweepWebhookDto | Record<string, any>;
-    query?: Record<string, any>;
-    pathInstrument?: string;
-    pathSide?: string;
-    source?: 'DHAN_WEBHOOK' | 'SIMULATION';
-    ignoreCutoff?: boolean;
-    now?: Date;
-  }): Promise<{
-    success: boolean;
-    accepted: boolean;
-    ignoredReason?: string;
-    message: string;
-    watches: LiquiditySweepWatch[];
-    deduplicatedCount: number;
-    scheduler: any;
-  }> {
-    const now = params.now || new Date();
-    const clock = this.getIstClock(now);
-
-    if (!params.ignoreCutoff && this.isAtOrAfterCutoff(clock)) {
-      this.logger.log(`⏰ Ignored liquidity sweep webhook after 3:00 PM IST (${clock.formattedIst})`);
-      return {
-        success: true,
-        accepted: false,
-        ignoredReason: 'AFTER_3PM_IST',
-        message: `Webhook ignored because current time (${clock.formattedIst}) is at or after 3:00 PM IST cutoff.`,
-        watches: [],
-        deduplicatedCount: 0,
-        scheduler: null,
-      };
-    }
-
-    const body = (params.body && typeof params.body === 'object' ? params.body : {}) as Record<string, any>;
-    const query = (params.query && typeof params.query === 'object' ? params.query : {}) as Record<string, any>;
-    const cond = body.condition && typeof body.condition === 'object' ? body.condition : {};
-
-    const masterList = await this.getTradedMasterList();
-    if (masterList.length === 0) {
-      throw new BadRequestException('No traded master instruments configured in master_data/traded_instruments');
-    }
-
-    // 1. Resolve instrument from URL path/query or any standard Dhan payload field
-    const candidateInputs = [
-      params.pathInstrument,
-      query.instrument,
-      query.symbol,
-      body.instrument,
-      body.alertInstrument,
-      body.tradingSymbol,
-      body.customSymbol,
-      body.symbol,
-      body.ticker,
-      body.securityId,
-      cond.securityId,
-      cond.tradingSymbol,
-    ];
-
-    let matchedInstrument: TradedInstrumentRecord | null = null;
-    for (const candidate of candidateInputs) {
-      matchedInstrument = this.matchMasterInstrument(candidate, masterList);
-      if (matchedInstrument) break;
-    }
-
-    const explicitUrlSide = this.parseExplicitSide(params.pathSide || query.side);
-    const explicitPayloadSide = this.parseExplicitSide(body.side || body.transactionType);
-    const resolvedExplicitSide = explicitUrlSide || explicitPayloadSide;
-    const explicitLevel =
-      Number(query.level || body.level || body.alertTargetPrice || body.triggerPrice || cond.comparingValue || body.price) ||
-      null;
-
-    // 2. Determine target instruments: specific match or blind-POST fallback across preferred instruments
-    let targets: Array<{
-      instrument: TradedInstrumentRecord;
-      side: LiquiditySweepSide;
-      sideSource: LiquiditySweepWatch['sideSource'];
-      market: { yahooSymbol: string; spot: number | null; dayHigh: number | null; dayLow: number | null };
-    }> = [];
-
-    if (matchedInstrument) {
-      const market = await this.inspectIntradayMarket(matchedInstrument.symbolName);
-      const side = resolvedExplicitSide || this.inferSideFromMarket(market.spot, market.dayHigh, market.dayLow);
-      const sideSource: LiquiditySweepWatch['sideSource'] = explicitUrlSide
-        ? 'URL'
-        : explicitPayloadSide
-          ? 'PAYLOAD'
-          : 'AUTO_YAHOO_DAY_EXTREME';
-      targets.push({ instrument: matchedInstrument, side, sideSource, market });
-    } else {
-      // Blind POST with no recognizable instrument field: inspect all preferred master instruments
-      const inspections = await Promise.all(
-        masterList.map(async (inst) => ({
-          inst,
-          market: await this.inspectIntradayMarket(inst.symbolName),
-        })),
-      );
-
-      // Prefer instruments currently near today's Day High or Day Low (within 0.20%); fallback to all 4
-      const nearExtremes = inspections.filter(({ market }) => {
-        if (!market.spot || !market.dayHigh || !market.dayLow || market.dayHigh <= market.dayLow) return false;
-        const distLowPct = Math.abs(market.spot - market.dayLow) / market.dayLow;
-        const distHighPct = Math.abs(market.dayHigh - market.spot) / market.dayHigh;
-        return distLowPct <= 0.002 || distHighPct <= 0.002;
-      });
-
-      const chosen = nearExtremes.length > 0 ? nearExtremes : inspections;
-      targets = chosen.map(({ inst, market }) => ({
-        instrument: inst,
-        side: resolvedExplicitSide || this.inferSideFromMarket(market.spot, market.dayHigh, market.dayLow),
-        sideSource: explicitUrlSide
-          ? 'URL'
-          : explicitPayloadSide
-            ? 'PAYLOAD'
-            : 'AUTO_YAHOO_DAY_EXTREME',
-        market,
-      }));
-    }
-
-    const existingWatches = await this.getAllWatches(100);
-    const triggerCandleStartEpoch = Math.floor(clock.epochSec / 300) * 300;
-    const savedWatches: LiquiditySweepWatch[] = [];
-    let deduplicatedCount = 0;
-
-    for (const target of targets) {
-      const existingActive = existingWatches.find(
-        (w) =>
-          w.status === 'MONITORING' &&
-          w.dateIst === clock.dateStr &&
-          w.instrument.toUpperCase() === target.instrument.symbolName.toUpperCase() &&
-          w.side === target.side,
-      );
-
-      if (existingActive) {
-        deduplicatedCount += 1;
-        savedWatches.push(existingActive);
-        continue;
-      }
-
-      const id = `LSW-${clock.dateStr.replace(/-/g, '')}-${target.instrument.symbolName.toUpperCase()}-${target.side}-${Date.now().toString(36).slice(-4)}`;
-      const watch: LiquiditySweepWatch = {
-        id,
-        dateIst: clock.dateStr,
-        instrument: target.instrument.symbolName.toUpperCase(),
-        displayName: target.instrument.displayName,
-        yahooSymbol: target.market.yahooSymbol,
-        securityId: String(target.instrument.securityId),
-        side: target.side,
-        sideSource: target.sideSource,
-        sweptLevel: explicitLevel && explicitLevel > 0 ? explicitLevel : target.market.spot,
-        spotPriceAtTrigger: target.market.spot,
-        dayHighAtTrigger: target.market.dayHigh,
-        dayLowAtTrigger: target.market.dayLow,
-        status: 'MONITORING',
-        triggeredAt: now.toISOString(),
-        triggeredAtIst: clock.formattedIst,
-        triggeredAtEpoch: clock.epochSec,
-        triggerCandleStartEpoch,
-        lastCheckedAt: null,
-        lastEvaluatedCandle: null,
-        reversalCandle: null,
-        notifiedAt: null,
-        expiredAt: null,
-        cancelledAt: null,
-        checksCount: 0,
-        schedulerJobName: this.cloudSchedulerService.getJobName(),
-        schedulerSyncResult: null,
-        source: params.source || 'DHAN_WEBHOOK',
-        rawWebhookMeta: Object.keys(body).length > 0 ? body : null,
-      };
-
-      await this.saveWatch(watch);
-      savedWatches.push(watch);
-    }
-
-    // 3. Create or verify the shared temporary 5-minute Cloud Scheduler job
-    const schedulerRes = await this.cloudSchedulerService.ensureMonitorJobExists();
-    for (const w of savedWatches) {
-      w.schedulerSyncResult = {
-        success: schedulerRes.success,
-        created: schedulerRes.created,
-        alreadyExisted: schedulerRes.alreadyExisted,
-        error: schedulerRes.error,
-      };
-      await this.saveWatch(w);
-    }
-
-    this.logger.log(
-      `🎯 Liquidity sweep webhook accepted: ${savedWatches.map((w) => `${w.instrument}:${w.side}`).join(', ')} (deduped=${deduplicatedCount})`,
-    );
+    const totalPnlPts = filled.reduce((sum, s) => sum + (s.pnlPts ?? 0), 0);
+    const totalMaxFav = filled.reduce((sum, s) => sum + (s.maxFavorableMovePts ?? 0), 0);
+    const totalMaxAdv = filled.reduce((sum, s) => sum + (s.maxAdverseMovePts ?? 0), 0);
+    const count = filled.length;
 
     return {
-      success: true,
-      accepted: true,
-      message: `Monitoring ${savedWatches.length} liquidity sweep setup(s) on 5m Yahoo Finance candles`,
-      watches: savedWatches,
-      deduplicatedCount,
-      scheduler: schedulerRes,
-    };
-  }
-
-  /**
-   * Evaluate all active MONITORING watches against fresh 5-minute Yahoo Finance candles.
-   * Called every 5 minutes by GCP Cloud Scheduler (`POST /api/liquidity-sweep/cron-check`)
-   * or manually by an admin.
-   */
-  async evaluateActiveWatches(options: { watchId?: string; force?: boolean; now?: Date } = {}): Promise<{
-    success: boolean;
-    checkedAt: string;
-    checkedAtIst: string;
-    cutoffTriggered: boolean;
-    evaluatedCount: number;
-    notifiedIds: string[];
-    expiredIds: string[];
-    remainingActiveCount: number;
-    schedulerDeleted: boolean;
-    schedulerDeleteResult?: any;
-  }> {
-    const now = options.now || new Date();
-    const clock = this.getIstClock(now);
-    const allWatches = await this.getAllWatches(150);
-
-    const activeWatches = allWatches.filter((w) => {
-      if (w.status !== 'MONITORING') return false;
-      if (options.watchId && w.id !== options.watchId) return false;
-      return true;
-    });
-
-    // 1. Expire any stale watches from previous dates immediately
-    const expiredIds: string[] = [];
-    const currentDayWatches: LiquiditySweepWatch[] = [];
-    for (const w of activeWatches) {
-      if (w.dateIst !== clock.dateStr && !options.force) {
-        w.status = 'EXPIRED_3PM';
-        w.expiredAt = now.toISOString();
-        await this.saveWatch(w);
-        expiredIds.push(w.id);
-      } else {
-        currentDayWatches.push(w);
-      }
-    }
-
-    // 2. Enforce 3:00 PM IST hard cutoff (silent Telegram, delete scheduler)
-    if (!options.force && this.isAtOrAfterCutoff(clock)) {
-      for (const w of currentDayWatches) {
-        w.status = 'EXPIRED_3PM';
-        w.expiredAt = now.toISOString();
-        w.lastCheckedAt = now.toISOString();
-        await this.saveWatch(w);
-        expiredIds.push(w.id);
-      }
-
-      const schedulerDeleteResult = await this.cloudSchedulerService.deleteMonitorJob();
-      this.logger.log(`⏰ 3:00 PM IST cutoff reached — expired ${expiredIds.length} watch(es) and deleted scheduler`);
-
-      return {
-        success: true,
-        checkedAt: now.toISOString(),
-        checkedAtIst: clock.formattedIst,
-        cutoffTriggered: true,
-        evaluatedCount: currentDayWatches.length,
-        notifiedIds: [],
-        expiredIds,
-        remainingActiveCount: 0,
-        schedulerDeleted: schedulerDeleteResult.success,
-        schedulerDeleteResult,
-      };
-    }
-
-    // 3. Evaluate each active watch against fresh 5-minute Yahoo Finance candles
-    const notifiedIds: string[] = [];
-    for (const watch of currentDayWatches) {
-      let candles: CandleData[] = [];
-      try {
-        const res = await this.yahooService.getCandles({
-          symbol: watch.yahooSymbol || watch.instrument,
-          interval: '5m',
-          range: '1d',
-          bypassCache: true,
-        });
-        candles = res.candles || [];
-      } catch (err: any) {
-        this.logger.warn(`Yahoo 5m fetch failed for ${watch.instrument}: ${err.message}`);
-        watch.lastCheckedAt = now.toISOString();
-        watch.checksCount = (watch.checksCount || 0) + 1;
-        await this.saveWatch(watch);
-        continue;
-      }
-
-      // Eligible closed 5m candles:
-      // - Started at or after the candle when Dhan webhook fired (triggerCandleStartEpoch)
-      // - Closed: either clock.epochSec >= c.time + 300, or a strictly newer candle exists after it
-      const maxCandleTime = candles.length > 0 ? candles[candles.length - 1].time : 0;
-      const eligibleClosed = candles.filter((c) => {
-        if (c.time < watch.triggerCandleStartEpoch) return false;
-        const isClosedByClock = clock.epochSec >= c.time + 300;
-        const isClosedByNextBar = maxCandleTime > c.time;
-        return options.force ? true : isClosedByClock || isClosedByNextBar;
-      });
-
-      const latestCandidate =
-        eligibleClosed.length > 0
-          ? eligibleClosed[eligibleClosed.length - 1]
-          : candles.length > 0
-            ? candles[candles.length - 1]
-            : null;
-
-      watch.lastCheckedAt = now.toISOString();
-      watch.checksCount = (watch.checksCount || 0) + 1;
-      watch.lastEvaluatedCandle = latestCandidate ? this.toCandleSnapshot(latestCandidate) : null;
-
-      // Find the first eligible closed 5m candle confirming reversal
-      const reversalBar = eligibleClosed.find((c) =>
-        watch.side === LiquiditySweepSide.BUY ? c.close > c.open : c.close < c.open,
-      );
-
-      if (reversalBar) {
-        const snapshot = this.toCandleSnapshot(reversalBar);
-        const msgHtml = this.formatRecommendationTelegramMessage(watch, snapshot, clock);
-        const teleRes = await this.telegramService.sendMessage(msgHtml, { parseMode: 'HTML' });
-
-        if (teleRes?.success || process.env.NODE_ENV === 'test') {
-          watch.status = 'NOTIFIED';
-          watch.reversalCandle = snapshot;
-          watch.notifiedAt = now.toISOString();
-          notifiedIds.push(watch.id);
-        } else {
-          this.logger.warn(
-            `Telegram send failed for ${watch.id} (${teleRes?.reason || 'unknown'}); keeping watch MONITORING to retry`,
-          );
-        }
-      }
-
-      await this.saveWatch(watch);
-    }
-
-    // 4. Delete temporary Cloud Scheduler job if zero active MONITORING watches remain
-    const refreshedAll = await this.getAllWatches(150);
-    const remainingActiveCount = refreshedAll.filter((w) => w.status === 'MONITORING').length;
-    let schedulerDeleted = false;
-    let schedulerDeleteResult: any = undefined;
-
-    if (remainingActiveCount === 0) {
-      schedulerDeleteResult = await this.cloudSchedulerService.deleteMonitorJob();
-      schedulerDeleted = Boolean(schedulerDeleteResult?.success);
-    }
-
-    return {
-      success: true,
-      checkedAt: now.toISOString(),
-      checkedAtIst: clock.formattedIst,
-      cutoffTriggered: false,
-      evaluatedCount: currentDayWatches.length,
-      notifiedIds,
-      expiredIds,
-      remainingActiveCount,
-      schedulerDeleted,
-      schedulerDeleteResult,
-    };
-  }
-
-  /**
-   * Format clean BUY / SELL liquidity sweep reversal recommendation in Telegram HTML.
-   */
-  public formatRecommendationTelegramMessage(
-    watch: LiquiditySweepWatch,
-    candle: CandleSnapshot,
-    clock: IstClock,
-  ): string {
-    const isBuy = watch.side === LiquiditySweepSide.BUY;
-    const header = isBuy
-      ? `🟢 <b>BUY RECOMMENDATION — LIQUIDITY SWEEP REVERSAL</b>`
-      : `🔴 <b>SELL RECOMMENDATION — LIQUIDITY SWEEP REVERSAL</b>`;
-
-    const rationale = isBuy
-      ? 'Swept low liquidity pool &amp; printed a closed 5m green reversal candle.'
-      : 'Swept high liquidity pool &amp; printed a closed 5m red reversal candle.';
-
-    const lines: string[] = [
-      header,
-      '',
-      `• <b>Action:</b> ${isBuy ? '🟢 <b>BUY</b>' : '🔴 <b>SELL</b>'}`,
-      `• <b>Instrument:</b> <code>${escapeHtml(watch.displayName)} (${escapeHtml(watch.instrument)})</code>`,
-      `• <b>Setup:</b> ${rationale}`,
-      '',
-      `📊 <b>5m Reversal Candle (${escapeHtml(candle.timeIst)}):</b>`,
-      `• <b>Open:</b> ${formatNumberInr(candle.open)} | <b>Close:</b> ${formatNumberInr(candle.close)}`,
-      `• <b>High:</b> ${formatNumberInr(candle.high)} | <b>Low:</b> ${formatNumberInr(candle.low)}`,
-    ];
-
-    if (watch.sweptLevel) {
-      lines.push(`• <b>Sweep Trigger Level:</b> ${formatNumberInr(watch.sweptLevel)}`);
-    }
-
-    lines.push('');
-    lines.push(`• <b>Webhook Hit:</b> ${escapeHtml(watch.triggeredAtIst)}`);
-    lines.push(`• <b>Notified At:</b> ${escapeHtml(clock.formattedIst)}`);
-
-    return lines.join('\n');
-  }
-
-  async cancelWatch(id: string): Promise<{
-    success: boolean;
-    watch: LiquiditySweepWatch;
-    schedulerDeleted: boolean;
-  }> {
-    const watch = await this.getWatchById(id);
-    if (!watch) {
-      throw new BadRequestException(`Liquidity sweep watch ${id} not found`);
-    }
-
-    watch.status = 'CANCELLED';
-    watch.cancelledAt = new Date().toISOString();
-    await this.saveWatch(watch);
-
-    const all = await this.getAllWatches(150);
-    const remaining = all.filter((w) => w.status === 'MONITORING').length;
-    let schedulerDeleted = false;
-    if (remaining === 0) {
-      const del = await this.cloudSchedulerService.deleteMonitorJob();
-      schedulerDeleted = Boolean(del.success);
-    }
-
-    return { success: true, watch, schedulerDeleted };
-  }
-
-  async stopAllAndDeleteScheduler(): Promise<{
-    success: boolean;
-    cancelledCount: number;
-    schedulerDeleteResult: any;
-  }> {
-    const all = await this.getAllWatches(150);
-    const active = all.filter((w) => w.status === 'MONITORING');
-    const nowIso = new Date().toISOString();
-    for (const w of active) {
-      w.status = 'CANCELLED';
-      w.cancelledAt = nowIso;
-      await this.saveWatch(w);
-    }
-    const schedulerDeleteResult = await this.cloudSchedulerService.deleteMonitorJob();
-    return {
-      success: true,
-      cancelledCount: active.length,
-      schedulerDeleteResult,
-    };
-  }
-
-  async deleteWatch(id: string): Promise<{ success: boolean; schedulerDeleted: boolean }> {
-    const existing = await this.getWatchById(id);
-    if (!existing) {
-      throw new BadRequestException(`Liquidity sweep watch ${id} not found`);
-    }
-    this.memoryStore.delete(id);
-    if (this.firestoreService && this.firestoreService.isReady()) {
-      await this.firestoreService.deleteDoc(COLLECTION_NAME, id);
-    }
-
-    const all = await this.getAllWatches(150);
-    const remaining = all.filter((w) => w.status === 'MONITORING').length;
-    let schedulerDeleted = false;
-    if (remaining === 0) {
-      const del = await this.cloudSchedulerService.deleteMonitorJob();
-      schedulerDeleted = Boolean(del.success);
-    }
-    return { success: true, schedulerDeleted };
-  }
-
-  async getDashboardState(): Promise<{
-    success: boolean;
-    active: LiquiditySweepWatch[];
-    history: LiquiditySweepWatch[];
-    scheduler: SchedulerJobStatus;
-    tradedInstruments: Array<{
-      symbolName: string;
-      displayName: string;
-      securityId: string;
-      yahooSymbol: string | null;
-    }>;
-    webhookEndpoints: {
-      generic: string;
-      perInstrument: Array<{
-        instrument: string;
-        displayName: string;
-        buyUrl: string;
-        sellUrl: string;
-      }>;
-    };
-  }> {
-    const [watches, scheduler, masterList] = await Promise.all([
-      this.getAllWatches(100),
-      this.cloudSchedulerService.getMonitorJobStatus(),
-      this.getTradedMasterList(),
-    ]);
-
-    const active = watches.filter((w) => w.status === 'MONITORING');
-    const history = watches.filter((w) => w.status !== 'MONITORING');
-
-    const base = (
-      this.config?.webhookBaseUrl ||
-      process.env.WEBHOOK_BASE_URL ||
-      'https://dhan-trader-api-218680608145.asia-south1.run.app'
-    )
-      .trim()
-      .replace(/\/+$/, '');
-
-    return {
-      success: true,
-      active,
-      history,
-      scheduler,
-      tradedInstruments: masterList.map((m) => ({
-        symbolName: m.symbolName,
-        displayName: m.displayName,
-        securityId: String(m.securityId),
-        yahooSymbol: this.yahooService.mapToYahooSymbol(m.symbolName),
-      })),
-      webhookEndpoints: {
-        generic: `${base}/api/webhooks/liquidity-sweep`,
-        perInstrument: masterList.map((m) => ({
-          instrument: m.symbolName,
-          displayName: m.displayName,
-          buyUrl: `${base}/api/webhooks/liquidity-sweep/${encodeURIComponent(m.symbolName)}/BUY`,
-          sellUrl: `${base}/api/webhooks/liquidity-sweep/${encodeURIComponent(m.symbolName)}/SELL`,
-        })),
-      },
+      totalDaysEvaluated,
+      totalCandlesAnalyzed,
+      totalSweepsTriggered: setups.length,
+      impulsesConfirmed,
+      entriesFilled: count,
+      stopLossHits,
+      eodExits,
+      noRetestCount,
+      expiredAtCutoff,
+      buySetups,
+      sellSetups,
+      winCount,
+      winRatePct: count > 0 ? roundPts((winCount / count) * 100) : 0,
+      totalPnlPts: roundPts(totalPnlPts),
+      avgMaxFavorablePts: count > 0 ? roundPts(totalMaxFav / count) : 0,
+      avgMaxAdversePts: count > 0 ? roundPts(totalMaxAdv / count) : 0,
     };
   }
 }

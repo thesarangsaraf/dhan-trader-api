@@ -1,142 +1,150 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsBoolean, IsEnum, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsEnum, IsInt, IsNumber, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
 
 export enum LiquiditySweepSide {
   BUY = 'BUY',
   SELL = 'SELL',
 }
 
-export class LiquiditySweepWebhookDto {
-  @ApiPropertyOptional({ description: 'Instrument symbol or name (e.g. NIFTY, BANKNIFTY, MIDCPNIFTY, SENSEX)' })
-  @IsString()
-  @IsOptional()
-  instrument?: string;
-
-  @ApiPropertyOptional({ description: 'Trade recommendation direction (BUY or SELL)', enum: LiquiditySweepSide })
-  @IsString()
-  @IsOptional()
-  side?: string;
-
-  @ApiPropertyOptional({ description: 'Optional liquidity pool price level' })
-  @IsNumber()
-  @IsOptional()
-  @Type(() => Number)
-  level?: number;
-
-  @ApiPropertyOptional({ description: 'Optional webhook verification token' })
-  @IsString()
-  @IsOptional()
-  token?: string;
-
-  // Standard Dhan alert / postback fields that may arrive in raw Dhan POST payloads
-  @ApiPropertyOptional({ description: 'Dhan client ID' })
-  @IsString()
-  @IsOptional()
-  dhanClientId?: string;
-
-  @ApiPropertyOptional({ description: 'Dhan security ID (e.g. 13 for NIFTY, 25 for BANKNIFTY)' })
-  @IsString()
-  @IsOptional()
-  securityId?: string;
-
-  @ApiPropertyOptional({ description: 'Dhan trading symbol' })
-  @IsString()
-  @IsOptional()
-  tradingSymbol?: string;
-
-  @ApiPropertyOptional({ description: 'Dhan custom symbol' })
-  @IsString()
-  @IsOptional()
-  customSymbol?: string;
-
-  @ApiPropertyOptional({ description: 'Generic symbol field' })
-  @IsString()
-  @IsOptional()
-  symbol?: string;
-
-  @ApiPropertyOptional({ description: 'Scrip / ticker alias' })
-  @IsString()
-  @IsOptional()
-  ticker?: string;
-
-  @ApiPropertyOptional({ description: 'Alert instrument name' })
-  @IsString()
-  @IsOptional()
-  alertInstrument?: string;
-
-  @ApiPropertyOptional({ description: 'Transaction type (BUY/SELL/B/S)' })
-  @IsString()
-  @IsOptional()
-  transactionType?: string;
-
-  @ApiPropertyOptional({ description: 'Trigger price from Dhan alert/order' })
-  @IsNumber()
-  @IsOptional()
-  @Type(() => Number)
-  triggerPrice?: number;
-
-  @ApiPropertyOptional({ description: 'Alert target price' })
-  @IsNumber()
-  @IsOptional()
-  @Type(() => Number)
-  alertTargetPrice?: number;
-
-  @ApiPropertyOptional({ description: 'Last/comparing price' })
-  @IsNumber()
-  @IsOptional()
-  @Type(() => Number)
-  price?: number;
-
-  @ApiPropertyOptional({ description: 'Dhan alert ID' })
-  @IsString()
-  @IsOptional()
-  alertId?: string;
-
-  @ApiPropertyOptional({ description: 'Dhan order ID' })
-  @IsString()
-  @IsOptional()
-  orderId?: string;
-
-  @ApiPropertyOptional({ description: 'Correlation ID' })
-  @IsString()
-  @IsOptional()
-  correlationId?: string;
-
-  @ApiPropertyOptional({ description: 'Dhan nested condition object' })
-  @IsOptional()
-  condition?: Record<string, any>;
+export enum HistoricalSweepIndex {
+  NIFTY50 = 'NIFTY50',
+  BANKNIFTY = 'BANKNIFTY',
 }
 
-export class SimulateLiquiditySweepDto {
-  @ApiProperty({ description: 'Preferred instrument (NIFTY, BANKNIFTY, MIDCPNIFTY, SENSEX)', example: 'NIFTY' })
-  @IsString()
-  instrument!: string;
-
-  @ApiProperty({ description: 'Sweep direction (BUY = sweep low, SELL = sweep high)', enum: LiquiditySweepSide, example: 'BUY' })
-  @IsEnum(LiquiditySweepSide)
-  side!: LiquiditySweepSide;
-
-  @ApiPropertyOptional({ description: 'Optional swept liquidity pool price level', example: 25600 })
-  @IsNumber()
-  @IsOptional()
-  @Type(() => Number)
-  level?: number;
-
-  @ApiPropertyOptional({ description: 'Allow testing outside market hours / after 3:00 PM IST', default: true })
-  @IsBoolean()
-  @IsOptional()
-  ignoreCutoff?: boolean;
+export enum SweepReferenceMode {
+  PDH_PDL = 'PDH_PDL',
+  CUSTOM_LEVEL = 'CUSTOM_LEVEL',
 }
 
-export class CronCheckLiquiditySweepDto {
-  @ApiPropertyOptional({ description: 'Optional specific watch ID to evaluate' })
+export enum SweepDirectionFilter {
+  BUY = 'BUY',
+  SELL = 'SELL',
+  BOTH = 'BOTH',
+}
+
+export class RunHistoricalSweepTestDto {
+  @ApiProperty({
+    description: 'Historical 5-minute dataset index stored in Firestore',
+    enum: HistoricalSweepIndex,
+    example: HistoricalSweepIndex.NIFTY50,
+  })
+  @IsEnum(HistoricalSweepIndex)
+  index!: HistoricalSweepIndex;
+
+  @ApiPropertyOptional({
+    description:
+      'Liquidity reference mode: PDH_PDL (Previous Day D-1 and unswept Day-Before-Yesterday D-2 High/Low) or CUSTOM_LEVEL (user-specified price level)',
+    enum: SweepReferenceMode,
+    default: SweepReferenceMode.PDH_PDL,
+  })
+  @IsEnum(SweepReferenceMode)
+  @IsOptional()
+  mode?: SweepReferenceMode = SweepReferenceMode.PDH_PDL;
+
+  @ApiPropertyOptional({
+    description: 'Direction filter: BUY (low sweep), SELL (high sweep), or BOTH',
+    enum: SweepDirectionFilter,
+    default: SweepDirectionFilter.BOTH,
+  })
+  @IsEnum(SweepDirectionFilter)
+  @IsOptional()
+  side?: SweepDirectionFilter = SweepDirectionFilter.BOTH;
+
+  @ApiPropertyOptional({
+    description: 'Start date inclusive in IST (YYYY-MM-DD)',
+    example: '2025-11-01',
+  })
   @IsString()
   @IsOptional()
-  watchId?: string;
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'fromDate must be in YYYY-MM-DD format' })
+  fromDate?: string;
 
-  @ApiPropertyOptional({ description: 'Bypass 3:00 PM IST cutoff for manual admin testing', default: false })
-  @IsBoolean()
+  @ApiPropertyOptional({
+    description: 'End date inclusive in IST (YYYY-MM-DD)',
+    example: '2025-11-30',
+  })
+  @IsString()
   @IsOptional()
-  force?: boolean;
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'toDate must be in YYYY-MM-DD format' })
+  toDate?: string;
+
+  @ApiPropertyOptional({
+    description: 'Start month inclusive in IST (YYYY-MM). Ignored if fromDate is set.',
+    example: '2025-11',
+  })
+  @IsString()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}$/, { message: 'fromMonth must be in YYYY-MM format' })
+  fromMonth?: string;
+
+  @ApiPropertyOptional({
+    description: 'End month inclusive in IST (YYYY-MM). Ignored if toDate is set.',
+    example: '2025-11',
+  })
+  @IsString()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}$/, { message: 'toMonth must be in YYYY-MM format' })
+  toMonth?: string;
+
+  @ApiPropertyOptional({
+    description: 'Custom liquidity pool price level (required when mode is CUSTOM_LEVEL)',
+    example: 25000,
+  })
+  @IsNumber()
+  @IsOptional()
+  @Min(0.01)
+  @Type(() => Number)
+  customLevel?: number;
+
+  @ApiPropertyOptional({
+    description: 'Intraday IST cutoff time (HH:MM) after which new sweeps/impulses/entries expire',
+    default: '15:00',
+    example: '15:00',
+  })
+  @IsString()
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'cutoffTimeIst must be in HH:MM format' })
+  cutoffTimeIst?: string = '15:00';
+
+  @ApiPropertyOptional({
+    description:
+      'Maximum trading days to wait for a retest of the Order Block entry level (0 = same-day only, default = 5 trading days)',
+    default: 5,
+    minimum: 0,
+    maximum: 30,
+  })
+  @IsInt()
+  @IsOptional()
+  @Min(0)
+  @Max(30)
+  @Type(() => Number)
+  maxRetestDays?: number = 5;
+
+  @ApiPropertyOptional({
+    description: 'Fixed stop loss in index points from entry price (0 disables stop loss, default = 12)',
+    default: 12,
+    minimum: 0,
+    maximum: 500,
+  })
+  @IsNumber()
+  @IsOptional()
+  @Min(0)
+  @Max(500)
+  @Type(() => Number)
+  stopLossPts?: number = 12;
+
+  @ApiPropertyOptional({
+    description:
+      'Maximum allowed sweep depth beyond reference level before reversal confirms (default: 40 pts for NIFTY50, 100 pts for BANKNIFTY; 0 = unlimited)',
+    example: 40,
+    minimum: 0,
+    maximum: 2000,
+  })
+  @IsNumber()
+  @IsOptional()
+  @Min(0)
+  @Max(2000)
+  @Type(() => Number)
+  maxSweepDistancePts?: number;
 }

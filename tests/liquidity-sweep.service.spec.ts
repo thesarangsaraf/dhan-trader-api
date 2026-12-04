@@ -1,231 +1,283 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { HistoricalDataService } from '../src/historical-data/historical-data.service';
 import { LiquiditySweepService } from '../src/liquidity-sweep/liquidity-sweep.service';
-import { LiquiditySweepSide } from '../src/liquidity-sweep/dto/liquidity-sweep.dto';
+import {
+  HistoricalSweepIndex,
+  SweepDirectionFilter,
+  SweepReferenceMode,
+} from '../src/liquidity-sweep/dto/liquidity-sweep.dto';
 
-function makeIstDate(dateStr: string, hh: number, mm: number, ss = 0): Date {
+function istEpoch(dateStr: string, hh: number, mm: number): number {
   const h = String(hh).padStart(2, '0');
   const m = String(mm).padStart(2, '0');
-  const s = String(ss).padStart(2, '0');
-  return new Date(`${dateStr}T${h}:${m}:${s}+05:30`);
+  return Math.floor(new Date(`${dateStr}T${h}:${m}:00+05:30`).getTime() / 1000);
 }
 
-describe('LiquiditySweepService', () => {
-  const masterInstruments = [
-    { symbolName: 'NIFTY', displayName: 'Nifty 50', underlyingSymbol: 'NIFTY', securityId: '13' },
-    { symbolName: 'BANKNIFTY', displayName: 'Nifty Bank', underlyingSymbol: 'BANKNIFTY', securityId: '25' },
-    { symbolName: 'MIDCPNIFTY', displayName: 'Nifty Midcap Select', underlyingSymbol: 'MIDCPNIFTY', securityId: '442' },
-    { symbolName: 'SENSEX', displayName: 'Sensex', underlyingSymbol: 'SENSEX', securityId: '51' },
-  ];
+function makeCandle(dateStr: string, hh: number, mm: number, open: number, high: number, low: number, close: number) {
+  const epoch = istEpoch(dateStr, hh, mm);
+  return {
+    epoch,
+    timestampIST: HistoricalDataService.epochToIstString(epoch),
+    open,
+    high,
+    low,
+    close,
+    volume: 1000,
+  };
+}
 
-  function createHarness() {
-    const sentMessages: string[] = [];
-    let ensureCalls = 0;
-    let deleteCalls = 0;
-    const candlesBySymbol: Record<string, any[]> = {};
-
-    const mockYahoo: any = {
-      mapToYahooSymbol: (sym: string) => {
-        const up = sym.toUpperCase();
-        if (up === 'NIFTY') return '^NSEI';
-        if (up === 'BANKNIFTY') return '^NSEBANK';
-        if (up === 'MIDCPNIFTY') return 'NIFTY_MID_SELECT.NS';
-        if (up === 'SENSEX') return '^BSESN';
-        return sym;
-      },
-      getCandles: async (opts: { symbol: string; bypassCache?: boolean }) => {
-        assert.strictEqual(opts.bypassCache, true, 'Liquidity sweep must bypass Yahoo candle cache');
-        const list = candlesBySymbol[opts.symbol] || candlesBySymbol['NIFTY'] || [];
+describe('LiquiditySweepService (Historic Data Backtest with 40-pt Sweep Limit & 12-pt SL)', () => {
+  function createHarness(candlesByIndex: Record<string, any[]> = {}) {
+    const mockHistoricalDataService: any = {
+      getStatus: async (indexKey = 'NIFTY50') => {
+        const list = candlesByIndex[indexKey] || [];
         return {
-          symbol: opts.symbol,
-          yahooSymbol: mockYahoo.mapToYahooSymbol(opts.symbol),
-          interval: '5m',
-          range: '1d',
-          lastPrice: list.length > 0 ? list[list.length - 1].close : 25500,
+          storedInFirestore: list.length > 0,
+          syncInProgress: false,
+          sourceRepo: 'https://github.com/example',
+          collection: `historical_candles/${indexKey}_5M`,
+          metadata: list.length
+            ? {
+                symbol: indexKey === 'BANKNIFTY' ? 'BANK NIFTY' : 'NIFTY 50',
+                totalCandles: list.length,
+                firstMonth: '2025-10',
+                lastMonth: '2025-11',
+                months: ['2025-10', '2025-11'],
+                updatedAt: '2025-11-30T10:00:00.000Z',
+              }
+            : null,
+        };
+      },
+      getFiveMinCandles: async (indexKey: string, query: any) => {
+        const list = candlesByIndex[indexKey] || [];
+        return {
+          success: true,
+          symbol: indexKey === 'BANKNIFTY' ? 'BANK NIFTY' : 'NIFTY 50',
+          timeframe: '5m',
+          monthsRead: query?.fromMonth ? [query.fromMonth] : ['2025-11'],
+          count: list.length,
           candles: list,
         };
       },
     };
 
-    const mockInstruments: any = {
-      getTradedInstruments: async () => ({ instruments: masterInstruments }),
-    };
-
-    const mockTelegram: any = {
-      sendMessage: async (text: string) => {
-        sentMessages.push(text);
-        return { success: true };
-      },
-    };
-
-    const mockScheduler: any = {
-      getJobName: () => 'projects/dhan-trader-514002/locations/asia-south1/jobs/liquidity-sweep-monitor',
-      ensureMonitorJobExists: async () => {
-        ensureCalls += 1;
-        return {
-          success: true,
-          created: ensureCalls === 1,
-          alreadyExisted: ensureCalls > 1,
-          jobName: mockScheduler.getJobName(),
-        };
-      },
-      deleteMonitorJob: async () => {
-        deleteCalls += 1;
-        return {
-          success: true,
-          deleted: true,
-          alreadyDeleted: false,
-          jobName: mockScheduler.getJobName(),
-        };
-      },
-      getMonitorJobStatus: async () => ({
-        jobId: 'liquidity-sweep-monitor',
-        jobName: mockScheduler.getJobName(),
-        exists: ensureCalls > deleteCalls,
-        state: ensureCalls > deleteCalls ? 'ENABLED' : 'NOT_FOUND',
-        schedule: '1-56/5 9-15 * * 1-5',
-        timeZone: 'Asia/Kolkata',
-        targetUrl: 'https://example.run.app/api/liquidity-sweep/cron-check',
-        checkedAt: new Date().toISOString(),
-      }),
-    };
-
-    const service = new LiquiditySweepService(
-      mockYahoo,
-      mockInstruments,
-      mockTelegram,
-      mockScheduler,
-    );
-
-    return {
-      service,
-      sentMessages,
-      candlesBySymbol,
-      getEnsureCalls: () => ensureCalls,
-      getDeleteCalls: () => deleteCalls,
-    };
+    const service = new LiquiditySweepService(mockHistoricalDataService);
+    return { service };
   }
 
-  it('ignores incoming webhooks at or after 3:00 PM IST without creating watches or scheduler', async () => {
-    const { service, getEnsureCalls } = createHarness();
-    const after3pm = makeIstDate('2026-11-27', 15, 0, 5);
-
-    const res = await service.handleIncomingWebhook({
-      body: { tradingSymbol: 'NIFTY', transactionType: 'BUY' },
-      now: after3pm,
+  it('reports available historical datasets from HistoricalDataService', async () => {
+    const { service } = createHarness({
+      NIFTY50: [makeCandle('2025-11-03', 9, 15, 25700, 25740, 25660, 25690)],
     });
 
-    assert.strictEqual(res.accepted, false);
-    assert.strictEqual(res.ignoredReason, 'AFTER_3PM_IST');
-    assert.strictEqual(res.watches.length, 0);
-    assert.strictEqual(getEnsureCalls(), 0);
+    const res = await service.getAvailableDatasets();
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.datasets.length, 2);
+    assert.strictEqual(res.datasets[0].index, 'NIFTY50');
+    assert.strictEqual(res.datasets[0].storedInFirestore, true);
+    assert.strictEqual(res.datasets[1].index, 'BANKNIFTY');
+    assert.strictEqual(res.datasets[1].storedInFirestore, false);
   });
 
-  it('resolves instrument from Dhan payload securityId, auto-infers BUY near Day Low, and notifies on immediate 5m green candle', async () => {
-    const { service, sentMessages, candlesBySymbol, getEnsureCalls, getDeleteCalls } = createHarness();
+  it('accepts NIFTY50 sweep within 40 pts and applies default 12-pt stop loss', async () => {
+    // PDL = 25700. Sweep goes to 25668 (32 pts <= 40 pts limit).
+    // OB = 25685 high -> Entry = 25685, SL = 25673 (-12 pts).
+    // Next day fills at 25685, bounces +35 pts, then hits 25673 SL.
+    const candles = [
+      makeCandle('2025-10-31', 9, 15, 25800, 25850, 25700, 25740),
 
-    const t1010 = Math.floor(makeIstDate('2026-11-27', 10, 10).getTime() / 1000);
-    const t1015 = Math.floor(makeIstDate('2026-11-27', 10, 15).getTime() / 1000);
+      makeCandle('2025-11-03', 9, 15, 25710, 25720, 25690, 25695), // sweeps 25700 by 10 pts
+      makeCandle('2025-11-03', 9, 30, 25685, 25685, 25668, 25672), // red OB (H=25685, 32 pts below PDL)
+      makeCandle('2025-11-03', 9, 35, 25673, 25715, 25670, 25712), // green impulse breaking 25685
+      makeCandle('2025-11-03', 15, 25, 25720, 25735, 25705, 25725),
 
-    // At 10:12 AM IST, spot is near day low (25405 vs low 25400 / high 25650) => infers BUY
-    candlesBySymbol['NIFTY'] = [
-      { time: t1010, open: 25450, high: 25460, low: 25400, close: 25405, volume: 100 },
-    ];
-    candlesBySymbol['^NSEI'] = candlesBySymbol['NIFTY'];
-
-    const webhookTime = makeIstDate('2026-11-27', 10, 12);
-    const hookRes = await service.handleIncomingWebhook({
-      body: { securityId: '13', triggerPrice: 25402 },
-      now: webhookTime,
-    });
-
-    assert.strictEqual(hookRes.accepted, true);
-    assert.strictEqual(hookRes.watches.length, 1);
-    assert.strictEqual(hookRes.watches[0].instrument, 'NIFTY');
-    assert.strictEqual(hookRes.watches[0].side, LiquiditySweepSide.BUY);
-    assert.strictEqual(hookRes.watches[0].sideSource, 'AUTO_YAHOO_DAY_EXTREME');
-    assert.strictEqual(getEnsureCalls(), 1);
-
-    // At 10:16 AM IST, the 10:10-10:15 candle closed green (25405 -> 25445)
-    candlesBySymbol['^NSEI'] = [
-      { time: t1010, open: 25405, high: 25450, low: 25398, close: 25445, volume: 200 },
-      { time: t1015, open: 25445, high: 25452, low: 25440, close: 25448, volume: 50 },
+      makeCandle('2025-11-04', 10, 15, 25698, 25700, 25680, 25690), // fills BUY at 25685 (low 25680 > 25673 SL)
+      makeCandle('2025-11-04', 10, 35, 25690, 25720, 25688, 25715), // +35 fav
+      makeCandle('2025-11-04', 11, 30, 25682, 25684, 25665, 25668), // hits 25673 SL
+      makeCandle('2025-11-04', 15, 25, 25600, 25610, 25590, 25595),
     ];
 
-    const checkRes = await service.evaluateActiveWatches({
-      now: makeIstDate('2026-11-27', 10, 16),
+    const { service } = createHarness({ NIFTY50: candles });
+
+    const res = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.NIFTY50,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.BUY,
+      fromDate: '2025-11-03',
+      toDate: '2025-11-03',
+      maxRetestDays: 5,
     });
 
-    assert.strictEqual(checkRes.notifiedIds.length, 1);
-    assert.strictEqual(checkRes.remainingActiveCount, 0);
-    assert.strictEqual(checkRes.schedulerDeleted, true);
-    assert.strictEqual(getDeleteCalls(), 1);
-    assert.strictEqual(sentMessages.length, 1);
-    assert.ok(sentMessages[0].includes('BUY RECOMMENDATION'));
-    assert.ok(sentMessages[0].includes('NIFTY'));
+    assert.strictEqual(res.maxSweepDistancePts, 40);
+    assert.strictEqual(res.stopLossPts, 12);
+    assert.strictEqual(res.summary.stopLossHits, 1);
+    assert.strictEqual(res.summary.totalPnlPts, -12);
+
+    const setup = res.setups[0];
+    assert.strictEqual(setup.status, 'STOP_LOSS_HIT');
+    assert.strictEqual(setup.entryPrice, 25685);
+    assert.strictEqual(setup.stopLossPrice, 25673);
+    assert.strictEqual(setup.exitPrice, 25673);
+    assert.strictEqual(setup.pnlPts, -12);
+    assert.strictEqual(setup.maxFavorableMovePts, 35);
+    assert.strictEqual(setup.maxAdverseMovePts, 12);
   });
 
-  it('handles SELL reversal on closed 5m red candle and monitors multiple instruments concurrently', async () => {
-    const { service, sentMessages, candlesBySymbol, getDeleteCalls } = createHarness();
-    const t1100 = Math.floor(makeIstDate('2026-11-27', 11, 0).getTime() / 1000);
-    const t1105 = Math.floor(makeIstDate('2026-11-27', 11, 5).getTime() / 1000);
+  it('rejects NIFTY50 moves exceeding 40 pts past PDH/PDL as breakouts, not sweeps', async () => {
+    // PDL = 25711.20. Low = 25645.50 (65.7 pts below PDL > 40 pts limit) -> rejected!
+    const candles = [
+      makeCandle('2025-10-31', 9, 15, 25900, 25953.75, 25711.2, 25732.55),
+      makeCandle('2025-11-03', 9, 15, 25696.85, 25738.75, 25659.2, 25687.85), // 52 pts below PDL
+      makeCandle('2025-11-03', 9, 30, 25677.7, 25677.7, 25645.5, 25666.95), // 65.7 pts below PDL
+      makeCandle('2025-11-03', 9, 35, 25667.7, 25709.7, 25662.15, 25709.7),
+      makeCandle('2025-11-04', 10, 15, 25697.9, 25698.0, 25673.9, 25683.95),
+    ];
 
-    candlesBySymbol['NIFTY'] = [{ time: t1100, open: 25500, high: 25510, low: 25480, close: 25485, volume: 100 }];
-    candlesBySymbol['^NSEI'] = candlesBySymbol['NIFTY'];
-    candlesBySymbol['BANKNIFTY'] = [{ time: t1100, open: 53000, high: 53120, low: 52990, close: 53115, volume: 100 }];
-    candlesBySymbol['^NSEBANK'] = candlesBySymbol['BANKNIFTY'];
+    const { service } = createHarness({ NIFTY50: candles });
 
-    const hookAt = makeIstDate('2026-11-27', 11, 2);
-    await service.handleIncomingWebhook({ pathInstrument: 'NIFTY', pathSide: 'BUY', now: hookAt });
-    await service.handleIncomingWebhook({ pathInstrument: 'BANKNIFTY', pathSide: 'SELL', now: hookAt });
+    const defaultRes = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.NIFTY50,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.BUY,
+      fromDate: '2025-11-03',
+      toDate: '2025-11-03',
+    });
 
-    // Deduplicate identical NIFTY BUY
-    const dupRes = await service.handleIncomingWebhook({ pathInstrument: 'NIFTY', pathSide: 'BUY', now: hookAt });
-    assert.strictEqual(dupRes.deduplicatedCount, 1);
+    assert.strictEqual(defaultRes.maxSweepDistancePts, 40);
+    assert.strictEqual(defaultRes.setups.length, 0);
 
-    // At 11:06: NIFTY closed red (no BUY yet), BANKNIFTY closed red (SELL triggers!)
-    candlesBySymbol['^NSEI'] = [{ time: t1100, open: 25500, high: 25505, low: 25475, close: 25480, volume: 120 }];
-    candlesBySymbol['^NSEBANK'] = [{ time: t1100, open: 53110, high: 53130, low: 53020, close: 53035, volume: 150 }];
-
-    const check1 = await service.evaluateActiveWatches({ now: makeIstDate('2026-11-27', 11, 6) });
-    assert.strictEqual(check1.notifiedIds.length, 1);
-    assert.strictEqual(check1.remainingActiveCount, 1);
-    assert.strictEqual(check1.schedulerDeleted, false);
-    assert.strictEqual(getDeleteCalls(), 0);
-    assert.ok(sentMessages[0].includes('SELL RECOMMENDATION'));
-    assert.ok(sentMessages[0].includes('BANKNIFTY'));
-
-    // At 11:11: NIFTY 11:05 bar closes green (BUY triggers, scheduler now deleted!)
-    candlesBySymbol['^NSEI'].push({ time: t1105, open: 25480, high: 25530, low: 25478, close: 25525, volume: 210 });
-    const check2 = await service.evaluateActiveWatches({ now: makeIstDate('2026-11-27', 11, 11) });
-    assert.strictEqual(check2.notifiedIds.length, 1);
-    assert.strictEqual(check2.remainingActiveCount, 0);
-    assert.strictEqual(check2.schedulerDeleted, true);
-    assert.strictEqual(getDeleteCalls(), 1);
-    assert.ok(sentMessages[1].includes('BUY RECOMMENDATION'));
+    // Explicitly widening maxSweepDistancePts allows the deeper setup
+    const wideRes = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.NIFTY50,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.BUY,
+      fromDate: '2025-11-03',
+      toDate: '2025-11-03',
+      maxSweepDistancePts: 80,
+    });
+    assert.strictEqual(wideRes.setups.length, 1);
+    assert.strictEqual(wideRes.setups[0].entryPrice, 25677.7);
   });
 
-  it('expires unresolved watches silently and deletes scheduler at 3:00 PM IST cutoff', async () => {
-    const { service, sentMessages, candlesBySymbol, getDeleteCalls } = createHarness();
-    const t1430 = Math.floor(makeIstDate('2026-11-27', 14, 30).getTime() / 1000);
-    candlesBySymbol['SENSEX'] = [{ time: t1430, open: 80100, high: 80120, low: 80000, close: 80010, volume: 100 }];
-    candlesBySymbol['^BSESN'] = candlesBySymbol['SENSEX'];
+  it('defaults BANKNIFTY maxSweepDistancePts to 100 pts and exits EOD_CLOSE when SL is not hit', async () => {
+    // PDH = 52000. Sweep goes to 52080 (+80 pts <= 100 pts BANKNIFTY default), reverses at 52040.
+    const candles = [
+      makeCandle('2025-11-03', 9, 15, 51800, 52000, 51750, 51900),
+      makeCandle('2025-11-04', 9, 20, 51990, 52080, 52040, 52065), // green OB (L=52040 -> SL=52052)
+      makeCandle('2025-11-04', 9, 25, 52065, 52070, 52010, 52015), // red impulse < 52040
+      makeCandle('2025-11-04', 9, 40, 52020, 52045, 52015, 52025), // retest fills SELL at 52040 (H=52045 < 52052 SL)
+      makeCandle('2025-11-04', 15, 25, 51960, 51970, 51930, 51940), // EOD 51940 -> +100 pts
+    ];
 
-    await service.handleIncomingWebhook({
-      pathInstrument: 'SENSEX',
-      pathSide: 'BUY',
-      now: makeIstDate('2026-11-27', 14, 32),
+    const { service } = createHarness({ BANKNIFTY: candles });
+
+    const res = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.BANKNIFTY,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.SELL,
+      fromDate: '2025-11-04',
+      toDate: '2025-11-04',
     });
 
-    const cutoffRes = await service.evaluateActiveWatches({
-      now: makeIstDate('2026-11-27', 15, 1),
+    assert.strictEqual(res.maxSweepDistancePts, 100);
+    assert.strictEqual(res.summary.eodExits, 1);
+    assert.strictEqual(res.setups[0].status, 'EOD_EXIT');
+    assert.strictEqual(res.setups[0].pnlPts, 100);
+  });
+
+  it('supports CUSTOM_LEVEL, marks expired sweeps without impulse, and validates inputs', async () => {
+    const candles = [
+      makeCandle('2025-11-03', 14, 50, 52010, 52015, 51980, 51990), // 20 pts <= 100
+      makeCandle('2025-11-03', 15, 0, 51990, 52040, 51985, 52035),
+    ];
+    const { service } = createHarness({ BANKNIFTY: candles });
+
+    const res = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.BANKNIFTY,
+      mode: SweepReferenceMode.CUSTOM_LEVEL,
+      side: SweepDirectionFilter.BUY,
+      customLevel: 52000,
     });
 
-    assert.strictEqual(cutoffRes.cutoffTriggered, true);
-    assert.strictEqual(cutoffRes.expiredIds.length, 1);
-    assert.strictEqual(cutoffRes.remainingActiveCount, 0);
-    assert.strictEqual(cutoffRes.schedulerDeleted, true);
-    assert.strictEqual(getDeleteCalls(), 1);
-    assert.strictEqual(sentMessages.length, 0, '3:00 PM expiry must remain silent on Telegram');
+    assert.strictEqual(res.setups.length, 1);
+    assert.strictEqual(res.setups[0].status, 'EXPIRED_CUTOFF');
+
+    await assert.rejects(
+      () =>
+        service.runHistoricalBacktest({
+          index: HistoricalSweepIndex.BANKNIFTY,
+          mode: SweepReferenceMode.CUSTOM_LEVEL,
+        }),
+      BadRequestException,
+    );
+
+    await assert.rejects(
+      () =>
+        service.runHistoricalBacktest({
+          index: HistoricalSweepIndex.NIFTY50,
+          mode: SweepReferenceMode.PDH_PDL,
+        }),
+      NotFoundException,
+    );
+  });
+
+  it('considers unswept day-before-yesterday (D-2) high/low in PDH_PDL mode and avoids duplicate same-OB triggers', async () => {
+    // D-2 (2025-11-03): Low = 25700, High = 25950
+    // D-1 (2025-11-04): Inside day -> Low = 25760 (> 25700), High = 25880 (< 25950)
+    // D (2025-11-05):
+    //   09:15 dips to 25690 (70 pts below D-1 25760 -> D-1 breakout rejected, only 10 pts below D-2 25700 -> valid D-2 BUY!)
+    const candles = [
+      makeCandle('2025-11-03', 9, 15, 25850, 25950, 25700, 25820),
+      makeCandle('2025-11-04', 9, 15, 25800, 25880, 25760, 25810),
+      makeCandle('2025-11-05', 9, 15, 25750, 25760, 25690, 25695), // sweeps D-1 by 70 (>40), sweeps D-2 by 10 (<=40)
+      makeCandle('2025-11-05', 9, 20, 25695, 25708, 25692, 25694), // red OB (H=25708)
+      makeCandle('2025-11-05', 9, 25, 25696, 25735, 25695, 25732), // green impulse > 25708
+      makeCandle('2025-11-05', 10, 0, 25720, 25725, 25705, 25715), // retest fills at 25708
+      makeCandle('2025-11-05', 15, 25, 25740, 25750, 25735, 25745), // EOD 25745 -> +37 pts
+    ];
+
+    const { service } = createHarness({ NIFTY50: candles });
+
+    const res = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.NIFTY50,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.BUY,
+      fromDate: '2025-11-05',
+      toDate: '2025-11-05',
+    });
+
+    assert.strictEqual(res.setups.length, 1);
+    assert.strictEqual(res.setups[0].referenceDateIst, '2025-11-03');
+    assert.strictEqual(res.setups[0].referenceLevel, 25700);
+    assert.strictEqual(res.setups[0].entryPrice, 25708);
+    assert.strictEqual(res.setups[0].pnlPts, 37);
+    assert.ok(res.setups[0].id.endsWith('-D2'));
+  });
+
+  it('ignores D-2 low/high when D-1 already swept it and deduplicates identical sweep+OB hits', async () => {
+    // D-2 (2025-11-03): Low = 25720
+    // D-1 (2025-11-04): Low = 25700 (already swept D-2's 25720) -> D-2 should NOT be used
+    const candles = [
+      makeCandle('2025-11-03', 9, 15, 25800, 25850, 25720, 25780),
+      makeCandle('2025-11-04', 9, 15, 25770, 25820, 25700, 25750),
+      makeCandle('2025-11-05', 9, 15, 25740, 25745, 25710, 25715), // dips below 25720 only, not 25700
+      makeCandle('2025-11-05', 9, 20, 25715, 25718, 25705, 25708),
+      makeCandle('2025-11-05', 9, 25, 25708, 25750, 25707, 25748),
+      makeCandle('2025-11-05', 15, 25, 25740, 25755, 25735, 25750),
+    ];
+
+    const { service } = createHarness({ NIFTY50: candles });
+
+    const res = await service.runHistoricalBacktest({
+      index: HistoricalSweepIndex.NIFTY50,
+      mode: SweepReferenceMode.PDH_PDL,
+      side: SweepDirectionFilter.BUY,
+      fromDate: '2025-11-05',
+      toDate: '2025-11-05',
+    });
+
+    assert.strictEqual(res.setups.length, 0);
   });
 });
