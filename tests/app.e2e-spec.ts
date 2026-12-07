@@ -74,6 +74,10 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
         ...orderPayload,
       },
     }),
+    modifyOrder: async (orderId: string, orderPayload: any) => ({
+      ok: true,
+      data: { orderId, orderStatus: 'PENDING', ...orderPayload },
+    }),
     cancelOrder: async (orderId: string) => ({
       ok: true,
       data: { orderId, orderStatus: 'CANCELLED' },
@@ -992,6 +996,61 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     assert.strictEqual(res.body.status, 'SUCCESS');
   });
 
+  await t.test('POST /api/positions/stop-loss places SL on open F&O position and POST /api/positions/exit cancels open SL orders', async () => {
+    const slRes = await makeMockRequest('POST', '/api/positions/stop-loss', {
+      securityId: '45021',
+      orderType: 'SL',
+      triggerPrice: 110,
+      slippagePercent: 2,
+    });
+    assert.strictEqual(slRes.status, 201);
+    assert.strictEqual(slRes.body.success, true);
+    assert.strictEqual(slRes.body.order.transactionType, 'SELL');
+    assert.strictEqual(slRes.body.order.orderType, 'SL');
+    assert.strictEqual(slRes.body.order.triggerPrice, 110);
+
+    // Mock an active SL order in getOrders for modify & exit verification
+    const origGetOrders = mockDhanService.getOrders;
+    mockDhanService.getOrders = async () => ({
+      ok: true,
+      data: [
+        {
+          orderId: 'DHAN-SL-777',
+          tradingSymbol: 'NIFTY 24500 CE',
+          securityId: '45021',
+          exchangeSegment: 'NSE_FNO',
+          transactionType: 'SELL',
+          orderType: 'SL',
+          productType: 'INTRADAY',
+          quantity: 50,
+          remainingQuantity: 50,
+          price: 107.8,
+          triggerPrice: 110,
+          orderStatus: 'PENDING',
+        },
+      ],
+    });
+
+    try {
+      const modRes = await makeMockRequest('PUT', '/api/orders/DHAN-SL-777', {
+        triggerPrice: 120,
+        price: 118,
+      });
+      assert.strictEqual(modRes.status, 200);
+      assert.strictEqual(modRes.body.success, true);
+      assert.strictEqual(modRes.body.order.triggerPrice, 120);
+
+      const exitRes = await makeMockRequest('POST', '/api/positions/exit', {
+        securityId: '45021',
+      });
+      assert.strictEqual(exitRes.status, 200);
+      assert.strictEqual(exitRes.body.success, true);
+      assert.deepStrictEqual(exitRes.body.cancelledStopLossOrderIds, ['DHAN-SL-777']);
+    } finally {
+      mockDhanService.getOrders = origGetOrders;
+    }
+  });
+
   await t.test('GET /api/ledger returns Dhan account ledger summary and entries', async () => {
     const res = await makeMockRequest('GET', '/api/ledger?financialYear=2026-2027');
     assert.strictEqual(res.status, 200);
@@ -1262,6 +1321,23 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     );
     assert.strictEqual(traderCancelRes.status, 403);
     assert.ok(traderCancelRes.body.message.includes('Access denied'));
+
+    // 5b. Trader attempts POST /api/positions/stop-loss & POST /api/positions/exit -> 403 Forbidden
+    const traderSlRes = await makeMockRequest(
+      'POST',
+      '/api/positions/stop-loss',
+      { securityId: '45021', triggerPrice: 110 },
+      { authorization: `Bearer ${traderToken}` },
+    );
+    assert.strictEqual(traderSlRes.status, 403);
+
+    const traderExitRes = await makeMockRequest(
+      'POST',
+      '/api/positions/exit',
+      { securityId: '45021' },
+      { authorization: `Bearer ${traderToken}` },
+    );
+    assert.strictEqual(traderExitRes.status, 403);
 
     // 6. Trader attempts POST /api/alerts/conditional-order -> 403 Forbidden
     const traderCondAlertRes = await makeMockRequest(

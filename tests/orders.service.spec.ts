@@ -80,6 +80,14 @@ test('OrdersService (NestJS)', async (t) => {
         ...orderPayload,
       },
     }),
+    modifyOrder: async (orderId: string, orderPayload: any) => ({
+      ok: true,
+      data: {
+        orderId,
+        orderStatus: 'PENDING',
+        ...orderPayload,
+      },
+    }),
     cancelOrder: async (orderId: string) => ({
       ok: true,
       data: { orderId, orderStatus: 'CANCELLED' },
@@ -263,5 +271,197 @@ test('OrdersService (NestJS)', async (t) => {
     assert.strictEqual(ledger.summary.closingBalance, 150704.07);
     assert.strictEqual(ledger.summary.openingBalance, 100000);
     assert.strictEqual(ledger.entries[0].category, 'CHARGES_FEES');
+  });
+
+  await t.test('places Stop Loss order for open LONG and SHORT F&O positions with tick rounding and validation', async () => {
+    const placedPayloads: any[] = [];
+    const origPlaceOrder = mockDhanService.placeOrder;
+    const origGetPositions = mockDhanService.getPositions;
+    const origGetOrders = mockDhanService.getOrders;
+
+    mockDhanService.placeOrder = async (payload: any) => {
+      placedPayloads.push(payload);
+      return { ok: true, data: { orderId: 'SL-ORD-501', orderStatus: 'PENDING' } };
+    };
+    mockDhanService.getOrders = async () => ({ ok: true, data: [] });
+
+    try {
+      // 1. Long F&O position (netQty: 50, ltp: 135) -> SELL SL with auto 2% buffer & 0.05 tick rounding
+      const longRes = await service.placePositionStopLoss({
+        securityId: '45021',
+        triggerPrice: 110.03,
+        orderType: 'SL',
+      });
+      assert.strictEqual(longRes.success, true);
+      assert.strictEqual(longRes.order.transactionType, 'SELL');
+      assert.strictEqual(longRes.order.orderType, 'SL');
+      assert.strictEqual(longRes.order.triggerPrice, 110.05);
+      assert.strictEqual(longRes.order.price, 107.85);
+      assert.strictEqual(placedPayloads[0].quantity, 50);
+
+      // 2. Reject LONG SL triggerPrice >= LTP
+      await assert.rejects(
+        () =>
+          service.placePositionStopLoss({
+            securityId: '45021',
+            triggerPrice: 140,
+            orderType: 'SL',
+          }),
+        /must be below current LTP/,
+      );
+
+      // 3. Reject non-F&O segment
+      mockDhanService.getPositions = async () => ({
+        ok: true,
+        data: [
+          {
+            positionId: 'POS-EQ-1',
+            tradingSymbol: 'RELIANCE',
+            securityId: '2885',
+            exchangeSegment: 'NSE_EQ',
+            productType: 'INTRADAY',
+            netQty: 10,
+            ltp: 2500,
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          service.placePositionStopLoss({
+            securityId: '2885',
+            triggerPrice: 2400,
+            orderType: 'SL',
+          }),
+        /restricted to open F&O positions/,
+      );
+
+      // 4. Short F&O position (netQty: -75, ltp: 120) -> BUY SL-M
+      mockDhanService.getPositions = async () => ({
+        ok: true,
+        data: [
+          {
+            positionId: 'POS-45022',
+            tradingSymbol: 'NIFTY 24600 PE',
+            securityId: '45022',
+            exchangeSegment: 'BSE_FNO',
+            productType: 'MARGIN',
+            netQty: -75,
+            ltp: 120,
+          },
+        ],
+      });
+      const shortRes = await service.placePositionStopLoss({
+        securityId: '45022',
+        triggerPrice: 145,
+        orderType: 'SL-M',
+      });
+      assert.strictEqual(shortRes.order.transactionType, 'BUY');
+      assert.strictEqual(shortRes.order.orderType, 'SL-M');
+      assert.strictEqual(shortRes.order.price, 0);
+      assert.strictEqual(shortRes.order.quantity, 75);
+
+      // 5. Duplicate SL exceeding open quantity is rejected
+      mockDhanService.getOrders = async () => ({
+        ok: true,
+        data: [
+          {
+            orderId: 'EXISTING-SL-1',
+            securityId: '45022',
+            exchangeSegment: 'BSE_FNO',
+            transactionType: 'BUY',
+            orderType: 'SL',
+            productType: 'MARGIN',
+            quantity: 75,
+            remainingQuantity: 75,
+            triggerPrice: 145,
+            price: 148,
+            orderStatus: 'PENDING',
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          service.placePositionStopLoss({
+            securityId: '45022',
+            triggerPrice: 150,
+            orderType: 'SL',
+          }),
+        /already cover 75 of 75 Qty/,
+      );
+    } finally {
+      mockDhanService.placeOrder = origPlaceOrder;
+      mockDhanService.getPositions = origGetPositions;
+      mockDhanService.getOrders = origGetOrders;
+    }
+  });
+
+  await t.test('modifies an open SL order and cancels open SL orders on position exit', async () => {
+    const origGetOrders = mockDhanService.getOrders;
+    const origCancelOrder = mockDhanService.cancelOrder;
+    const origPlaceOrder = mockDhanService.placeOrder;
+    const callOrder: string[] = [];
+
+    mockDhanService.getOrders = async () => ({
+      ok: true,
+      data: [
+        {
+          orderId: 'SL-OPEN-99',
+          tradingSymbol: 'NIFTY 24500 CE',
+          securityId: '45021',
+          exchangeSegment: 'NSE_FNO',
+          transactionType: 'SELL',
+          orderType: 'SL',
+          productType: 'INTRADAY',
+          quantity: 50,
+          remainingQuantity: 50,
+          price: 108,
+          triggerPrice: 110,
+          orderStatus: 'PENDING',
+        },
+      ],
+    });
+
+    try {
+      // 1. Modify open SL order
+      const modRes = await service.modifyOrder('SL-OPEN-99', {
+        triggerPrice: 120,
+        price: 118,
+      });
+      assert.strictEqual(modRes.success, true);
+      assert.strictEqual(modRes.order.triggerPrice, 120);
+      assert.strictEqual(modRes.order.price, 118);
+
+      // 2. Exit position cancels open SL order first, then places MARKET exit
+      mockDhanService.cancelOrder = async (orderId: string) => {
+        callOrder.push(`CANCEL:${orderId}`);
+        return { ok: true, data: { orderId, orderStatus: 'CANCELLED' } };
+      };
+      mockDhanService.placeOrder = async (payload: any) => {
+        callOrder.push(`EXIT:${payload.transactionType}:${payload.orderType}:${payload.quantity}`);
+        return { ok: true, data: { orderId: 'EXIT-ORD-1', orderStatus: 'TRADED' } };
+      };
+
+      const exitRes = await service.exitPosition({ securityId: '45021' });
+      assert.strictEqual(exitRes.success, true);
+      assert.deepStrictEqual(exitRes.cancelledStopLossOrderIds, ['SL-OPEN-99']);
+      assert.deepStrictEqual(callOrder, ['CANCEL:SL-OPEN-99', 'EXIT:SELL:MARKET:50']);
+
+      // 3. If cancelling open SL fails, exitPosition aborts before placing market exit
+      callOrder.length = 0;
+      mockDhanService.cancelOrder = async () => ({
+        ok: false,
+        status: 400,
+        data: { errorMessage: 'Cancel failed' },
+      });
+      await assert.rejects(
+        () => service.exitPosition({ securityId: '45021' }),
+        /Failed to cancel open stop loss order SL-OPEN-99/,
+      );
+      assert.strictEqual(callOrder.length, 0);
+    } finally {
+      mockDhanService.getOrders = origGetOrders;
+      mockDhanService.cancelOrder = origCancelOrder;
+      mockDhanService.placeOrder = origPlaceOrder;
+    }
   });
 });

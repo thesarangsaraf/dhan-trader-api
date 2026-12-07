@@ -192,6 +192,13 @@ export class DhanService {
     });
   }
 
+  async modifyOrder(orderId: string, orderPayload: any): Promise<DhanApiResponse> {
+    return this.request(`/orders/${encodeURIComponent(orderId)}`, {
+      method: 'PUT',
+      body: orderPayload,
+    });
+  }
+
   async cancelOrder(orderId: string): Promise<DhanApiResponse> {
     return this.request(`/orders/${orderId}`, {
       method: 'DELETE',

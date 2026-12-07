@@ -3,6 +3,9 @@ import { DhanService } from '../dhan/dhan.service';
 import { TelegramService } from '../telegram/telegram.service';
 import { InstrumentsService } from '../instruments/instruments.service';
 import { PlaceOrderDto } from './dto/place-order.dto';
+import { PlacePositionStopLossDto } from './dto/place-position-stop-loss.dto';
+import { ModifyOrderDto } from './dto/modify-order.dto';
+import { ExitPositionDto } from './dto/exit-position.dto';
 import { GetTradeHistoryDto } from './dto/get-trade-history.dto';
 import { GetLedgerDto } from './dto/get-ledger.dto';
 import { getAvailableFinancialYears, resolveFinancialYearDates } from './utils/financial-year.util';
@@ -15,84 +18,97 @@ export class OrdersService {
     @Optional() private readonly instrumentsService?: InstrumentsService,
   ) {}
 
+  private mapDhanOrder(ord: any) {
+    const secId = String(ord.securityId || '');
+    const matched = this.instrumentsService?.findBySecurityId(secId);
+    const customSymbol =
+      (typeof matched === 'string'
+        ? matched
+        : matched?.customSymbol || matched?.symbol || matched?.name) ||
+      ord.customSymbol ||
+      ord.tradingSymbol ||
+      ord.symbol;
+
+    const limitPrice = parseFloat(ord.price || 0) || 0;
+    const averageTradedPrice =
+      parseFloat(ord.averageTradedPrice ?? ord.avgTradedPrice ?? ord.tradedPrice ?? 0) || 0;
+    const executedPrice = averageTradedPrice > 0 ? averageTradedPrice : limitPrice;
+    const quantity = parseInt(ord.quantity || ord.orderQty || 0, 10);
+    const filledQty =
+      ord.filledQty !== undefined && ord.filledQty !== null
+        ? parseInt(ord.filledQty, 10)
+        : undefined;
+    const remainingQuantity =
+      ord.remainingQuantity !== undefined && ord.remainingQuantity !== null
+        ? parseInt(ord.remainingQuantity, 10)
+        : undefined;
+
+    return {
+      orderId: String(ord.orderId || ord.order_id || ord.dhanOrderId || ''),
+      dhanClientId: ord.dhanClientId,
+      symbol: customSymbol || `${ord.securityId || ''}`,
+      customSymbol: customSymbol || undefined,
+      tradingSymbol: ord.tradingSymbol || ord.symbol || undefined,
+      securityId: secId,
+      exchangeSegment: ord.exchangeSegment || 'NSE_EQ',
+      transactionType: (ord.transactionType || 'BUY').toUpperCase(),
+      orderType: (ord.orderType || 'MARKET').toUpperCase(),
+      productType: (ord.productType || 'INTRADAY').toUpperCase(),
+      quantity,
+      filledQty,
+      remainingQuantity,
+      price: executedPrice,
+      limitPrice: limitPrice > 0 ? limitPrice : undefined,
+      averageTradedPrice: averageTradedPrice > 0 ? averageTradedPrice : undefined,
+      triggerPrice: parseFloat(ord.triggerPrice || 0),
+      status: (ord.orderStatus || ord.status || 'PENDING').toUpperCase(),
+      rejectionReason: ord.omsErrorDescription || ord.rejectionReason || undefined,
+      createTime: ord.createTime || ord.orderTimestamp || new Date().toISOString(),
+      updateTime: ord.updateTime || new Date().toISOString(),
+    };
+  }
+
   async getOrders() {
     const apiResult = await this.dhanService.getOrders();
 
     if (apiResult.ok && Array.isArray(apiResult.data)) {
-      return apiResult.data.map((ord: any) => {
-        const secId = String(ord.securityId || '');
-        const matched = this.instrumentsService?.findBySecurityId(secId);
-        const customSymbol = (typeof matched === 'string' ? matched : (matched?.customSymbol || matched?.symbol || matched?.name))
-          || ord.customSymbol
-          || ord.tradingSymbol
-          || ord.symbol;
-
-        const limitPrice = parseFloat(ord.price || 0) || 0;
-        const averageTradedPrice =
-          parseFloat(ord.averageTradedPrice ?? ord.avgTradedPrice ?? ord.tradedPrice ?? 0) || 0;
-        const executedPrice = averageTradedPrice > 0 ? averageTradedPrice : limitPrice;
-        const quantity = parseInt(ord.quantity || ord.orderQty || 0, 10);
-        const filledQty =
-          ord.filledQty !== undefined && ord.filledQty !== null
-            ? parseInt(ord.filledQty, 10)
-            : undefined;
-        const remainingQuantity =
-          ord.remainingQuantity !== undefined && ord.remainingQuantity !== null
-            ? parseInt(ord.remainingQuantity, 10)
-            : undefined;
-
-        return {
-          orderId: String(ord.orderId || ord.order_id || ord.dhanOrderId || ''),
-          dhanClientId: ord.dhanClientId,
-          symbol: customSymbol || `${ord.securityId || ''}`,
-          customSymbol: customSymbol || undefined,
-          tradingSymbol: ord.tradingSymbol || ord.symbol || undefined,
-          securityId: secId,
-          exchangeSegment: ord.exchangeSegment || 'NSE_EQ',
-          transactionType: (ord.transactionType || 'BUY').toUpperCase(),
-          orderType: (ord.orderType || 'MARKET').toUpperCase(),
-          productType: (ord.productType || 'INTRADAY').toUpperCase(),
-          quantity,
-          filledQty,
-          remainingQuantity,
-          price: executedPrice,
-          limitPrice: limitPrice > 0 ? limitPrice : undefined,
-          averageTradedPrice: averageTradedPrice > 0 ? averageTradedPrice : undefined,
-          triggerPrice: parseFloat(ord.triggerPrice || 0),
-          status: (ord.orderStatus || ord.status || 'PENDING').toUpperCase(),
-          rejectionReason: ord.omsErrorDescription || ord.rejectionReason || undefined,
-          createTime: ord.createTime || ord.orderTimestamp || new Date().toISOString(),
-          updateTime: ord.updateTime || new Date().toISOString(),
-        };
-      });
+      return apiResult.data.map((ord: any) => this.mapDhanOrder(ord));
     }
 
     if (!apiResult.ok) {
-      const errorMsg = apiResult.data?.errorMessage
-        || apiResult.data?.message
-        || apiResult.data?.data?.['808']
-        || apiResult.error
-        || `Dhan API error (HTTP ${apiResult.status})`;
-      throw new BadGatewayException(errorMsg);
+      throw new BadGatewayException(
+        this.extractDhanError(apiResult, `Dhan API error (HTTP ${apiResult.status})`),
+      );
     }
 
     return [];
   }
 
   async getPositions() {
-    const [posResult, fundsResult] = await Promise.all([
+    const ordersPromise =
+      typeof this.dhanService.getOrders === 'function'
+        ? this.dhanService.getOrders().catch(() => ({ ok: false, data: [] }))
+        : Promise.resolve({ ok: false, data: [] });
+
+    const [posResult, fundsResult, ordersResult] = await Promise.all([
       this.dhanService.getPositions(),
       this.dhanService.getFundLimits(),
+      ordersPromise,
     ]);
 
     if (!posResult.ok) {
-      const errorMsg = posResult.data?.errorMessage
-        || posResult.data?.message
-        || posResult.data?.data?.['808']
-        || posResult.error
-        || `Failed to fetch positions from Dhan API (HTTP ${posResult.status})`;
-      throw new BadGatewayException(errorMsg);
+      throw new BadGatewayException(
+        this.extractDhanError(
+          posResult,
+          `Failed to fetch positions from Dhan API (HTTP ${posResult.status})`,
+        ),
+      );
     }
+
+    const mappedOrders =
+      ordersResult.ok && Array.isArray(ordersResult.data)
+        ? ordersResult.data.map((ord: any) => this.mapDhanOrder(ord))
+        : [];
 
     const rawPositions = Array.isArray(posResult.data) ? posResult.data : [];
     const positionsList = rawPositions.map((p: any) => {
@@ -129,6 +145,26 @@ export class OrdersService {
         }
       }
 
+      const productType = String(p.productType || 'INTRADAY').toUpperCase();
+      const exitAction = netQty > 0 ? 'SELL' : 'BUY';
+      const activeStopLossOrders =
+        netQty !== 0
+          ? mappedOrders
+              .filter((ord: any) => this.isOpenStopLossOrder(ord, secId, exitAction, productType))
+              .map((ord: any) => ({
+                orderId: ord.orderId,
+                orderType: ord.orderType,
+                transactionType: ord.transactionType,
+                productType: ord.productType,
+                quantity: ord.quantity,
+                remainingQuantity: ord.remainingQuantity,
+                triggerPrice: ord.triggerPrice,
+                limitPrice: ord.limitPrice,
+                price: ord.price,
+                status: ord.status,
+              }))
+          : [];
+
       return {
         positionId: p.positionId || `POS-${p.securityId}`,
         symbol: customSymbol || `SEC-${p.securityId}`,
@@ -136,7 +172,7 @@ export class OrdersService {
         tradingSymbol: p.tradingSymbol || p.symbol || undefined,
         securityId: secId,
         exchangeSegment: p.exchangeSegment || 'NSE_EQ',
-        productType: p.productType || 'INTRADAY',
+        productType,
         netQty,
         buyQty: p.buyQty || 0,
         sellQty: p.sellQty || 0,
@@ -148,6 +184,7 @@ export class OrdersService {
         ltp: parseFloat(String(p.ltp ?? p.lastPrice ?? 0)) || 0,
         realizedPnL: p.realizedProfit !== undefined ? p.realizedProfit : (p.realizedPnL || 0),
         unrealizedPnL: p.unrealizedProfit !== undefined ? p.unrealizedProfit : (p.unrealizedPnL || 0),
+        activeStopLossOrders,
       };
     });
 
@@ -391,6 +428,420 @@ export class OrdersService {
       apiResult?.error ||
       fallback
     );
+  }
+
+  private isFnoSegment(exchangeSegment?: string): boolean {
+    const seg = String(exchangeSegment || '').toUpperCase();
+    return (
+      seg === 'NSE_FNO' ||
+      seg === 'BSE_FNO' ||
+      seg === 'NSE_FO' ||
+      seg === 'BSE_FO' ||
+      seg === 'NFO' ||
+      seg === 'BFO'
+    );
+  }
+
+  private resolveTickSize(securityId: string): number {
+    const matched = this.instrumentsService?.findBySecurityId?.(String(securityId)) as any;
+    const tick = Number(matched?.tickSize || 0);
+    return tick > 0 ? tick : 0.05;
+  }
+
+  private roundToTickSize(value: number, tickSize = 0.05): number {
+    const tick = tickSize > 0 ? tickSize : 0.05;
+    return Math.round(Math.round(value / tick) * tick * 100) / 100;
+  }
+
+  private isOpenStopLossOrder(
+    ord: any,
+    securityId: string,
+    exitAction: string,
+    productType?: string,
+  ): boolean {
+    if (String(ord.securityId || '') !== String(securityId)) return false;
+    const status = String(ord.status || ord.orderStatus || '').toUpperCase();
+    if (status !== 'PENDING' && status !== 'TRANSIT') return false;
+    const orderType = String(ord.orderType || '').toUpperCase();
+    if (orderType !== 'SL' && orderType !== 'SL-M') return false;
+    const txType = String(ord.transactionType || '').toUpperCase();
+    if (txType !== exitAction.toUpperCase()) return false;
+    if (productType) {
+      const ordProduct = String(ord.productType || '').toUpperCase();
+      if (ordProduct && ordProduct !== productType.toUpperCase()) return false;
+    }
+    return true;
+  }
+
+  private findMatchingOpenPosition(
+    positions: any[],
+    securityId: string,
+    exchangeSegment?: string,
+    productType?: string,
+  ) {
+    const targetSecId = String(securityId || '').trim();
+    const targetSegment = exchangeSegment ? exchangeSegment.toUpperCase() : undefined;
+    const targetProduct = productType ? productType.toUpperCase() : undefined;
+
+    const matches = positions.filter((p: any) => {
+      if (p.netQty === 0) return false;
+      if (String(p.securityId || '') !== targetSecId) return false;
+      if (targetSegment && String(p.exchangeSegment || '').toUpperCase() !== targetSegment) {
+        return false;
+      }
+      if (targetProduct && String(p.productType || '').toUpperCase() !== targetProduct) {
+        return false;
+      }
+      return true;
+    });
+
+    if (matches.length === 0) {
+      throw new BadRequestException(
+        `No open position found for security ID ${targetSecId}${targetProduct ? ` (${targetProduct})` : ''}.`,
+      );
+    }
+
+    if (matches.length > 1) {
+      throw new BadRequestException(
+        `Multiple open positions found for security ID ${targetSecId}; please specify productType.`,
+      );
+    }
+
+    return matches[0];
+  }
+
+  private validateStopLossPriceOrdering(
+    orderType: 'SL' | 'SL-M',
+    exitAction: 'BUY' | 'SELL',
+    triggerPrice: number,
+    limitPrice: number,
+    currentLtp?: number,
+  ) {
+    if (triggerPrice <= 0) {
+      throw new BadRequestException('Stop loss trigger price must be greater than 0.');
+    }
+
+    const isLongExit = exitAction === 'SELL';
+    if (currentLtp && currentLtp > 0) {
+      if (isLongExit && triggerPrice >= currentLtp) {
+        throw new BadRequestException(
+          `Stop loss trigger price (₹${triggerPrice}) for a LONG position must be below current LTP (₹${currentLtp}).`,
+        );
+      }
+      if (!isLongExit && triggerPrice <= currentLtp) {
+        throw new BadRequestException(
+          `Stop loss trigger price (₹${triggerPrice}) for a SHORT position must be above current LTP (₹${currentLtp}).`,
+        );
+      }
+    }
+
+    if (orderType === 'SL') {
+      if (limitPrice <= 0) {
+        throw new BadRequestException('Limit price must be greater than 0 for SL limit orders.');
+      }
+      if (isLongExit && limitPrice > triggerPrice) {
+        throw new BadRequestException(
+          `For a SELL Stop Loss order, limit price (₹${limitPrice}) cannot be higher than trigger price (₹${triggerPrice}).`,
+        );
+      }
+      if (!isLongExit && limitPrice < triggerPrice) {
+        throw new BadRequestException(
+          `For a BUY Stop Loss order, limit price (₹${limitPrice}) cannot be lower than trigger price (₹${triggerPrice}).`,
+        );
+      }
+    }
+  }
+
+  private notifyTelegramBestEffort(lines: string[]) {
+    if (typeof (this.telegramService as any)?.sendMessage === 'function') {
+      Promise.resolve((this.telegramService as any).sendMessage(lines.join('\n'))).catch(() => {});
+    }
+  }
+
+  /**
+   * Place a native exchange Stop Loss order (SL / SL-M) for an existing open F&O position.
+   */
+  async placePositionStopLoss(dto: PlacePositionStopLossDto) {
+    const { positions } = await this.getPositions();
+    const position = this.findMatchingOpenPosition(
+      positions,
+      dto.securityId,
+      dto.exchangeSegment,
+      dto.productType,
+    );
+
+    if (!this.isFnoSegment(position.exchangeSegment)) {
+      throw new BadRequestException(
+        `Stop loss placement is restricted to open F&O positions (NSE_FNO / BSE_FNO). Received segment: ${position.exchangeSegment}.`,
+      );
+    }
+
+    const isLong = position.netQty > 0;
+    const exitAction: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
+    const maxQty = Math.abs(position.netQty);
+    const qty = dto.quantity !== undefined ? Math.floor(Number(dto.quantity)) : maxQty;
+
+    if (isNaN(qty) || qty <= 0 || qty > maxQty) {
+      throw new BadRequestException(
+        `Stop loss quantity must be between 1 and open position quantity (${maxQty}).`,
+      );
+    }
+
+    const activeSlOrders: any[] = Array.isArray(position.activeStopLossOrders)
+      ? position.activeStopLossOrders
+      : [];
+    const coveredQty = activeSlOrders.reduce(
+      (sum, o) => sum + Number(o.remainingQuantity ?? o.quantity ?? 0),
+      0,
+    );
+    if (coveredQty + qty > maxQty) {
+      throw new BadRequestException(
+        `Active stop loss orders already cover ${coveredQty} of ${maxQty} Qty for ${position.symbol}. Modify or cancel the existing SL order first.`,
+      );
+    }
+
+    const orderType = (dto.orderType || 'SL').toUpperCase() as 'SL' | 'SL-M';
+    const tickSize = this.resolveTickSize(position.securityId);
+    const triggerPrice = this.roundToTickSize(Number(dto.triggerPrice), tickSize);
+
+    let limitPrice = 0;
+    if (orderType === 'SL') {
+      if (dto.price !== undefined && dto.price !== null && dto.price > 0) {
+        limitPrice = this.roundToTickSize(Number(dto.price), tickSize);
+      } else {
+        const buffer =
+          dto.slippagePoints !== undefined
+            ? Number(dto.slippagePoints)
+            : triggerPrice * ((dto.slippagePercent ?? 2) / 100);
+        const rawLimit = isLong
+          ? Math.max(tickSize, triggerPrice - buffer)
+          : triggerPrice + buffer;
+        limitPrice = this.roundToTickSize(rawLimit, tickSize);
+      }
+    }
+
+    this.validateStopLossPriceOrdering(orderType, exitAction, triggerPrice, limitPrice, position.ltp);
+
+    const apiResult = await this.dhanService.placeOrder({
+      dhanClientId: this.dhanService['config'].clientId,
+      transactionType: exitAction,
+      exchangeSegment: position.exchangeSegment,
+      productType: position.productType,
+      orderType,
+      validity: dto.validity || 'DAY',
+      securityId: String(position.securityId),
+      quantity: qty,
+      price: limitPrice,
+      triggerPrice,
+    });
+
+    if (!apiResult.ok || !apiResult.data) {
+      throw new BadRequestException(
+        this.extractDhanError(apiResult, `Dhan API rejected stop loss order (HTTP ${apiResult.status})`),
+      );
+    }
+
+    const liveOrderId = String(
+      apiResult.data.orderId || apiResult.data.dhanOrderId || apiResult.data.id || '',
+    );
+    if (!liveOrderId) {
+      throw new BadGatewayException('Dhan API response did not contain an order ID');
+    }
+
+    const displaySymbol = (position.customSymbol || position.symbol).toUpperCase();
+    const liveOrder = {
+      orderId: liveOrderId,
+      dhanClientId: this.dhanService['config'].clientId,
+      symbol: displaySymbol,
+      customSymbol: displaySymbol,
+      tradingSymbol: position.tradingSymbol || position.symbol,
+      securityId: String(position.securityId),
+      exchangeSegment: position.exchangeSegment,
+      transactionType: exitAction,
+      orderType,
+      productType: position.productType,
+      quantity: qty,
+      price: limitPrice,
+      limitPrice: limitPrice > 0 ? limitPrice : undefined,
+      triggerPrice,
+      status: (apiResult.data.orderStatus || 'PENDING').toUpperCase(),
+      createTime: new Date().toISOString(),
+      updateTime: new Date().toISOString(),
+    };
+
+    this.notifyTelegramBestEffort([
+      '🛡️ <b>F&O STOP LOSS PLACED</b>',
+      `• <b>Contract:</b> ${displaySymbol}`,
+      `• <b>Action:</b> ${exitAction} ${qty} Qty (${orderType})`,
+      `• <b>Trigger:</b> ₹${triggerPrice.toFixed(2)}${orderType === 'SL' ? ` | <b>Limit:</b> ₹${limitPrice.toFixed(2)}` : ''}`,
+      `• <b>Order ID:</b> <code>${liveOrderId}</code>`,
+    ]);
+
+    return {
+      success: true,
+      source: 'dhan_api',
+      order: liveOrder,
+      position: {
+        securityId: position.securityId,
+        symbol: position.customSymbol || position.symbol,
+        netQty: position.netQty,
+        ltp: position.ltp,
+        entryPrice: position.entryPrice,
+      },
+    };
+  }
+
+  /**
+   * Modify an open pending/transit order on Dhan (e.g. trail or adjust an active Stop Loss order).
+   */
+  async modifyOrder(orderId: string, dto: ModifyOrderDto) {
+    if (!orderId) {
+      throw new BadRequestException('Order ID is required');
+    }
+
+    const orders = await this.getOrders();
+    const existing = orders.find((o: any) => String(o.orderId) === String(orderId));
+    if (!existing) {
+      throw new BadRequestException(`Order ${orderId} was not found in the live order book.`);
+    }
+
+    const status = String(existing.status || '').toUpperCase();
+    if (status !== 'PENDING' && status !== 'TRANSIT') {
+      throw new BadRequestException(
+        `Order ${orderId} cannot be modified because its status is ${status}.`,
+      );
+    }
+
+    const orderType = (dto.orderType || existing.orderType || 'SL').toUpperCase();
+    const quantity = dto.quantity !== undefined ? Math.floor(Number(dto.quantity)) : existing.quantity;
+    if (isNaN(quantity) || quantity <= 0) {
+      throw new BadRequestException('Quantity must be a positive integer.');
+    }
+
+    const tickSize = this.resolveTickSize(existing.securityId);
+    const triggerPrice =
+      dto.triggerPrice !== undefined
+        ? this.roundToTickSize(Number(dto.triggerPrice), tickSize)
+        : this.roundToTickSize(Number(existing.triggerPrice || 0), tickSize);
+
+    let price =
+      dto.price !== undefined
+        ? this.roundToTickSize(Number(dto.price), tickSize)
+        : this.roundToTickSize(Number(existing.limitPrice ?? existing.price ?? 0), tickSize);
+
+    if (orderType === 'SL-M' || orderType === 'MARKET') {
+      price = 0;
+    }
+
+    if (orderType === 'SL' || orderType === 'SL-M') {
+      const txType = (existing.transactionType || 'SELL').toUpperCase() as 'BUY' | 'SELL';
+      this.validateStopLossPriceOrdering(orderType as 'SL' | 'SL-M', txType, triggerPrice, price);
+    }
+
+    const payload = {
+      dhanClientId: this.dhanService['config'].clientId,
+      orderId: String(orderId),
+      orderType,
+      quantity,
+      price,
+      disclosedQuantity: dto.disclosedQuantity ?? 0,
+      triggerPrice,
+      validity: dto.validity || 'DAY',
+    };
+
+    const apiResult = await this.dhanService.modifyOrder(orderId, payload);
+    if (!apiResult.ok) {
+      throw new BadRequestException(
+        this.extractDhanError(apiResult, `Failed to modify order ${orderId} on Dhan API`),
+      );
+    }
+
+    const updatedOrder = {
+      ...existing,
+      orderType,
+      quantity,
+      price,
+      limitPrice: price > 0 ? price : undefined,
+      triggerPrice,
+      status: String(apiResult.data?.orderStatus || existing.status || 'PENDING').toUpperCase(),
+      updateTime: new Date().toISOString(),
+    };
+
+    if (orderType === 'SL' || orderType === 'SL-M') {
+      this.notifyTelegramBestEffort([
+        '✏️ <b>STOP LOSS MODIFIED</b>',
+        `• <b>Contract:</b> ${existing.customSymbol || existing.symbol}`,
+        `• <b>Order ID:</b> <code>${orderId}</code>`,
+        `• <b>Trigger:</b> ₹${triggerPrice.toFixed(2)}${orderType === 'SL' ? ` | <b>Limit:</b> ₹${price.toFixed(2)}` : ''}`,
+      ]);
+    }
+
+    return {
+      success: true,
+      source: 'dhan_api',
+      orderId,
+      order: updatedOrder,
+      message: `Order ${orderId} modified successfully on Dhan`,
+    };
+  }
+
+  /**
+   * Square off a single open position at Market and automatically cancel its open SL / SL-M orders.
+   */
+  async exitPosition(dto: ExitPositionDto) {
+    const { positions } = await this.getPositions();
+    const position = this.findMatchingOpenPosition(
+      positions,
+      dto.securityId,
+      dto.exchangeSegment,
+      dto.productType,
+    );
+
+    const exitAction: 'BUY' | 'SELL' = position.netQty > 0 ? 'SELL' : 'BUY';
+    const exitQty = Math.abs(position.netQty);
+    const shouldCancelSl = dto.cancelOpenStopLoss !== false;
+    const cancelledStopLossOrderIds: string[] = [];
+
+    if (shouldCancelSl && Array.isArray(position.activeStopLossOrders)) {
+      for (const slOrder of position.activeStopLossOrders) {
+        if (!slOrder?.orderId) continue;
+        const cancelRes = await this.dhanService.cancelOrder(slOrder.orderId);
+        if (!cancelRes.ok) {
+          throw new BadGatewayException(
+            `Failed to cancel open stop loss order ${slOrder.orderId} before exiting position: ${this.extractDhanError(cancelRes, `HTTP ${cancelRes.status}`)}`,
+          );
+        }
+        cancelledStopLossOrderIds.push(String(slOrder.orderId));
+      }
+    }
+
+    const placeRes = await this.placeOrder({
+      symbol: position.customSymbol || position.symbol,
+      customSymbol: position.customSymbol || position.symbol,
+      tradingSymbol: position.tradingSymbol || position.symbol,
+      securityId: position.securityId,
+      exchangeSegment: position.exchangeSegment,
+      transactionType: exitAction,
+      orderType: 'MARKET',
+      productType: position.productType,
+      quantity: exitQty,
+      price: 0,
+      triggerPrice: 0,
+    });
+
+    this.notifyTelegramBestEffort([
+      '🚪 <b>POSITION EXITED</b>',
+      `• <b>Contract:</b> ${(position.customSymbol || position.symbol).toUpperCase()}`,
+      `• <b>Action:</b> ${exitAction} ${exitQty} Qty @ MARKET`,
+      ...(cancelledStopLossOrderIds.length > 0
+        ? [`• <b>Cancelled Open SL Orders:</b> ${cancelledStopLossOrderIds.join(', ')}`]
+        : []),
+    ]);
+
+    return {
+      ...placeRes,
+      cancelledStopLossOrderIds,
+    };
   }
 
   async squareOffAllPositions() {
