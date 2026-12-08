@@ -29,7 +29,7 @@ export class InstrumentsController {
   @Roles(UserRole.ADMIN)
   @ApiOperation({
     summary: 'Update traded instruments configuration in Firestore (master_data/traded_instruments) (Admin only)',
-    description: 'Persists updated user preferences (preferredLots, stopLossPoints, order) while preserving NSE-fixed lotSize and official Dhan fields in master_data/traded_instruments.',
+    description: 'Persists updated user preferences (preferredLots, preferredLotOptions, stopLossPoints, order) while preserving NSE-fixed lotSize and official Dhan fields in master_data/traded_instruments.',
   })
   @ApiResponse({ status: 200, description: 'Traded instruments successfully updated' })
   @ApiResponse({ status: 403, description: 'Forbidden - only admin users can update traded instruments' })

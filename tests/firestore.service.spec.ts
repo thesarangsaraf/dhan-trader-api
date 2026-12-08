@@ -541,6 +541,42 @@ test('FirestoreService (NestJS)', async (t) => {
     assert.strictEqual(syncRes.data.instruments[0].lotSize, 65);
     assert.strictEqual(syncRes.data.instruments[0].preferredLots, 15);
 
+    // 5. Dynamic preferredLotOptions (1, 2, or 3+ options) can be saved per instrument and preserved on sync
+    const dynamicSave = await service.saveTradedInstruments({
+      instruments: [
+        {
+          ...syncRes.data.instruments[0],
+          preferredLots: 15,
+          preferredLotOptions: [10, 15],
+        },
+        {
+          ...syncRes.data.instruments[1],
+          preferredLots: 2,
+          preferredLotOptions: [2],
+        },
+      ],
+    });
+    assert.strictEqual(dynamicSave.success, true);
+    assert.deepStrictEqual(dynamicSave.data.instruments[0].preferredLotOptions, [10, 15]);
+    assert.deepStrictEqual(dynamicSave.data.instruments[1].preferredLotOptions, [2]);
+    assert.strictEqual(dynamicSave.data.instruments[1].preferredLots, 2);
+
+    const syncAfterDynamic = await service.syncTradedInstrumentsFromMasterJson(true);
+    assert.deepStrictEqual(syncAfterDynamic.data.instruments[0].preferredLotOptions, [10, 15]);
+    assert.deepStrictEqual(syncAfterDynamic.data.instruments[1].preferredLotOptions, [2]);
+    assert.strictEqual(syncAfterDynamic.data.instruments[1].preferredLots, 2);
+
+    // 6. Legacy Firestore doc without preferredLotOptions derives [preferredLots] instead of hardcoded [5, 10, 15]
+    const legacyDoc = store.get('master_data/traded_instruments');
+    delete legacyDoc.instruments[1].preferredLotOptions;
+    legacyDoc.instruments[1].preferredLots = 2;
+    store.set('master_data/traded_instruments', legacyDoc);
+
+    const legacyLoaded = await service.getTradedInstruments(true);
+    const bankLoaded = legacyLoaded.instruments.find((i) => i.securityId === '25');
+    assert.strictEqual(bankLoaded?.preferredLots, 2);
+    assert.deepStrictEqual(bankLoaded?.preferredLotOptions, [2]);
+
     service.setFirestoreInstance(mockDb);
   });
 

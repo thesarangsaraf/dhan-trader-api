@@ -141,6 +141,7 @@ export interface TradedInstrumentRecord {
   optTickSize: number;
   // User trading preferences (preserved across Dhan master syncs)
   preferredLots: number;
+  preferredLotOptions?: number[];
   stopLossPoints: number;
   enabled?: boolean;
   order: number;
@@ -156,9 +157,28 @@ export interface TradedInstrumentRecord {
 
 export type IndexConfigItem = TradedInstrumentRecord;
 
+function normalizePreferredLotOptions(rawOptions: unknown, preferredLots: number): number[] {
+  const cleanPref = Number.isFinite(preferredLots) && Number.isInteger(preferredLots) && preferredLots >= 1 ? preferredLots : 0;
+  if (Array.isArray(rawOptions)) {
+    const set = new Set<number>();
+    for (const val of rawOptions) {
+      const n = Number(val);
+      if (Number.isFinite(n) && Number.isInteger(n) && n >= 1 && n <= 1000) {
+        set.add(n);
+      }
+    }
+    if (cleanPref > 0) {
+      set.add(cleanPref);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }
+  return cleanPref > 0 ? [cleanPref] : [];
+}
+
 function enrichTradedInstrument(raw: TradedInstrumentRecord): TradedInstrumentRecord {
   const lotSize = raw.lotSize !== undefined && raw.lotSize !== null ? Number(raw.lotSize) : 0;
   const preferredLots = raw.preferredLots !== undefined && raw.preferredLots !== null ? Number(raw.preferredLots) : 0;
+  const preferredLotOptions = normalizePreferredLotOptions(raw.preferredLotOptions, preferredLots);
   const stopLossPoints =
     raw.stopLossPoints !== undefined && raw.stopLossPoints !== null
       ? Number(raw.stopLossPoints)
@@ -167,6 +187,7 @@ function enrichTradedInstrument(raw: TradedInstrumentRecord): TradedInstrumentRe
     ...raw,
     lotSize,
     preferredLots,
+    preferredLotOptions,
     stopLossPoints,
     order: raw.order !== undefined && raw.order !== null ? Number(raw.order) : 99,
     // In-memory API compatibility aliases (sourced strictly from Firestore values — never invented)
@@ -186,6 +207,12 @@ function stripToCleanFirestoreInstrument(raw: Partial<TradedInstrumentRecord>, f
   const base = fallback || ({} as TradedInstrumentRecord);
   const lotSize = Number(raw.lotSize ?? raw.defaultQuantityInOneLot ?? base.lotSize ?? 0);
   const preferredLots = Number(raw.preferredLots ?? raw.defaultLotSize ?? raw.defaultLots ?? base.preferredLots ?? 0);
+  const rawOptions = Array.isArray(raw.preferredLotOptions)
+    ? raw.preferredLotOptions
+    : Array.isArray(base.preferredLotOptions)
+      ? base.preferredLotOptions
+      : undefined;
+  const preferredLotOptions = normalizePreferredLotOptions(rawOptions, preferredLots);
   return {
     exchId: raw.exchId ?? base.exchId ?? '',
     segment: raw.segment ?? base.segment ?? '',
@@ -227,6 +254,7 @@ function stripToCleanFirestoreInstrument(raw: Partial<TradedInstrumentRecord>, f
     strikeStep: Number(raw.strikeStep ?? base.strikeStep ?? 0),
     optTickSize: Number(raw.optTickSize ?? base.optTickSize ?? 0),
     preferredLots,
+    preferredLotOptions,
     stopLossPoints: Number(raw.stopLossPoints ?? base.stopLossPoints ?? 0),
     ...(raw.enabled !== undefined
       ? { enabled: Boolean(raw.enabled) }
@@ -1446,9 +1474,17 @@ export class FirestoreService implements OnModuleInit {
       if (!prev) {
         return stripToCleanFirestoreInstrument(masterItem);
       }
+      const prevPreferredLots = prev.preferredLots ?? masterItem.preferredLots;
+      const prevLotOptions =
+        Array.isArray(prev.preferredLotOptions) && prev.preferredLotOptions.length > 0
+          ? prev.preferredLotOptions
+          : prev.preferredLots && prev.preferredLots > 0
+            ? [prev.preferredLots]
+            : masterItem.preferredLotOptions;
       return stripToCleanFirestoreInstrument({
         ...masterItem,
-        preferredLots: prev.preferredLots ?? masterItem.preferredLots,
+        preferredLots: prevPreferredLots,
+        preferredLotOptions: prevLotOptions,
         stopLossPoints: prev.stopLossPoints ?? masterItem.stopLossPoints,
         order: prev.order ?? masterItem.order,
       });

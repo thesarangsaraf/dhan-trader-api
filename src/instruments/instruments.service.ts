@@ -37,6 +37,7 @@ export interface InstrumentItem {
   expiryFlag?: string;
   strikeStep?: number;
   preferredLots?: number;
+  preferredLotOptions?: number[];
 }
 
 export interface OptionContractDetails {
@@ -790,6 +791,11 @@ export class InstrumentsService implements OnModuleInit {
       stopLossPoints?: number;
     })[] = rawIndices.map((idx) => {
       const preferredLots = idx.preferredLots ?? idx.defaultLotSize ?? idx.defaultLots ?? 0;
+      const preferredLotOptions = Array.isArray(idx.preferredLotOptions) && idx.preferredLotOptions.length > 0
+        ? idx.preferredLotOptions
+        : preferredLots > 0
+          ? [preferredLots]
+          : [];
       const lotSize = idx.lotSize ?? idx.defaultQuantityInOneLot ?? 0;
       const friendlyName = idx.displayName || idx.name || idx.symbolName || idx.symbol || '';
       return {
@@ -810,6 +816,7 @@ export class InstrumentsService implements OnModuleInit {
         expiryFlag: idx.expiryFlag,
         strikeStep: idx.strikeStep,
         preferredLots,
+        preferredLotOptions,
         defaultLots: preferredLots,
         defaultQuantity: preferredLots * lotSize,
         defaultLotSize: preferredLots,
@@ -846,6 +853,11 @@ export class InstrumentsService implements OnModuleInit {
 
     return rawIndices.map((idx) => {
       const preferredLots = (idx as any).preferredLots ?? (idx as any).defaultLotSize ?? (idx as any).defaultLots ?? 0;
+      const preferredLotOptions = Array.isArray((idx as any).preferredLotOptions) && (idx as any).preferredLotOptions.length > 0
+        ? (idx as any).preferredLotOptions
+        : preferredLots > 0
+          ? [preferredLots]
+          : [];
       const lotSize = (idx as any).lotSize ?? (idx as any).defaultQuantityInOneLot ?? 0;
       const friendlyName = (idx as any).displayName || idx.name || (idx as any).symbolName || idx.symbol || '';
       return {
@@ -866,6 +878,7 @@ export class InstrumentsService implements OnModuleInit {
         expiryFlag: (idx as any).expiryFlag,
         strikeStep: (idx as any).strikeStep,
         preferredLots,
+        preferredLotOptions,
         defaultLots: preferredLots,
         defaultQuantity: preferredLots * lotSize,
         defaultLotSize: preferredLots,

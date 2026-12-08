@@ -43,6 +43,7 @@
       "strikeStep": 50,
       "optTickSize": 0.05,
       "preferredLots": 5,
+      "preferredLotOptions": [5, 10, 15],
       "stopLossPoints": 12,
       "order": 1
     },
@@ -87,6 +88,7 @@
       "strikeStep": 100,
       "optTickSize": 0.05,
       "preferredLots": 5,
+      "preferredLotOptions": [5, 10, 15],
       "stopLossPoints": 20,
       "order": 2
     },
@@ -131,6 +133,7 @@
       "strikeStep": 25,
       "optTickSize": 0.05,
       "preferredLots": 5,
+      "preferredLotOptions": [5, 10, 15],
       "stopLossPoints": 15,
       "order": 3
     },
@@ -175,6 +178,7 @@
       "strikeStep": 100,
       "optTickSize": 0.05,
       "preferredLots": 5,
+      "preferredLotOptions": [5, 10, 15],
       "stopLossPoints": 30,
       "order": 4
     }
