@@ -99,12 +99,14 @@ export class DhanService {
       const response = await fetch(url, fetchOptions);
       clearTimeout(timeout);
 
-      const contentType = response.headers.get('content-type') || '';
+      const rawText = await response.text();
       let data: any;
-      if (contentType.includes('application/json')) {
-        data = await response.json();
-      } else {
-        data = await response.text();
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = rawText;
+        }
       }
 
       // If token unauthorized or invalid, check if a newer active token exists in Firestore and retry once (with 5-minute cooldown)

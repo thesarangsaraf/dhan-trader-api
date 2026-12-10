@@ -5,7 +5,6 @@ import { InstrumentsService } from '../instruments/instruments.service';
 import { PlaceOrderDto } from './dto/place-order.dto';
 import { PlacePositionStopLossDto } from './dto/place-position-stop-loss.dto';
 import { ModifyOrderDto } from './dto/modify-order.dto';
-import { ExitPositionDto } from './dto/exit-position.dto';
 import { GetTradeHistoryDto } from './dto/get-trade-history.dto';
 import { GetLedgerDto } from './dto/get-ledger.dto';
 import { getAvailableFinancialYears, resolveFinancialYearDates } from './utils/financial-year.util';
@@ -782,65 +781,6 @@ export class OrdersService {
       orderId,
       order: updatedOrder,
       message: `Order ${orderId} modified successfully on Dhan`,
-    };
-  }
-
-  /**
-   * Square off a single open position at Market and automatically cancel its open SL / SL-M orders.
-   */
-  async exitPosition(dto: ExitPositionDto) {
-    const { positions } = await this.getPositions();
-    const position = this.findMatchingOpenPosition(
-      positions,
-      dto.securityId,
-      dto.exchangeSegment,
-      dto.productType,
-    );
-
-    const exitAction: 'BUY' | 'SELL' = position.netQty > 0 ? 'SELL' : 'BUY';
-    const exitQty = Math.abs(position.netQty);
-    const shouldCancelSl = dto.cancelOpenStopLoss !== false;
-    const cancelledStopLossOrderIds: string[] = [];
-
-    if (shouldCancelSl && Array.isArray(position.activeStopLossOrders)) {
-      for (const slOrder of position.activeStopLossOrders) {
-        if (!slOrder?.orderId) continue;
-        const cancelRes = await this.dhanService.cancelOrder(slOrder.orderId);
-        if (!cancelRes.ok) {
-          throw new BadGatewayException(
-            `Failed to cancel open stop loss order ${slOrder.orderId} before exiting position: ${this.extractDhanError(cancelRes, `HTTP ${cancelRes.status}`)}`,
-          );
-        }
-        cancelledStopLossOrderIds.push(String(slOrder.orderId));
-      }
-    }
-
-    const placeRes = await this.placeOrder({
-      symbol: position.customSymbol || position.symbol,
-      customSymbol: position.customSymbol || position.symbol,
-      tradingSymbol: position.tradingSymbol || position.symbol,
-      securityId: position.securityId,
-      exchangeSegment: position.exchangeSegment,
-      transactionType: exitAction,
-      orderType: 'MARKET',
-      productType: position.productType,
-      quantity: exitQty,
-      price: 0,
-      triggerPrice: 0,
-    });
-
-    this.notifyTelegramBestEffort([
-      '🚪 <b>POSITION EXITED</b>',
-      `• <b>Contract:</b> ${(position.customSymbol || position.symbol).toUpperCase()}`,
-      `• <b>Action:</b> ${exitAction} ${exitQty} Qty @ MARKET`,
-      ...(cancelledStopLossOrderIds.length > 0
-        ? [`• <b>Cancelled Open SL Orders:</b> ${cancelledStopLossOrderIds.join(', ')}`]
-        : []),
-    ]);
-
-    return {
-      ...placeRes,
-      cancelledStopLossOrderIds,
     };
   }
 

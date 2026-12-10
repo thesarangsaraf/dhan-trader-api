@@ -395,11 +395,8 @@ test('OrdersService (NestJS)', async (t) => {
     }
   });
 
-  await t.test('modifies an open SL order and cancels open SL orders on position exit', async () => {
+  await t.test('modifies an open SL order on Dhan API', async () => {
     const origGetOrders = mockDhanService.getOrders;
-    const origCancelOrder = mockDhanService.cancelOrder;
-    const origPlaceOrder = mockDhanService.placeOrder;
-    const callOrder: string[] = [];
 
     mockDhanService.getOrders = async () => ({
       ok: true,
@@ -422,7 +419,6 @@ test('OrdersService (NestJS)', async (t) => {
     });
 
     try {
-      // 1. Modify open SL order
       const modRes = await service.modifyOrder('SL-OPEN-99', {
         triggerPrice: 120,
         price: 118,
@@ -430,38 +426,8 @@ test('OrdersService (NestJS)', async (t) => {
       assert.strictEqual(modRes.success, true);
       assert.strictEqual(modRes.order.triggerPrice, 120);
       assert.strictEqual(modRes.order.price, 118);
-
-      // 2. Exit position cancels open SL order first, then places MARKET exit
-      mockDhanService.cancelOrder = async (orderId: string) => {
-        callOrder.push(`CANCEL:${orderId}`);
-        return { ok: true, data: { orderId, orderStatus: 'CANCELLED' } };
-      };
-      mockDhanService.placeOrder = async (payload: any) => {
-        callOrder.push(`EXIT:${payload.transactionType}:${payload.orderType}:${payload.quantity}`);
-        return { ok: true, data: { orderId: 'EXIT-ORD-1', orderStatus: 'TRADED' } };
-      };
-
-      const exitRes = await service.exitPosition({ securityId: '45021' });
-      assert.strictEqual(exitRes.success, true);
-      assert.deepStrictEqual(exitRes.cancelledStopLossOrderIds, ['SL-OPEN-99']);
-      assert.deepStrictEqual(callOrder, ['CANCEL:SL-OPEN-99', 'EXIT:SELL:MARKET:50']);
-
-      // 3. If cancelling open SL fails, exitPosition aborts before placing market exit
-      callOrder.length = 0;
-      mockDhanService.cancelOrder = async () => ({
-        ok: false,
-        status: 400,
-        data: { errorMessage: 'Cancel failed' },
-      });
-      await assert.rejects(
-        () => service.exitPosition({ securityId: '45021' }),
-        /Failed to cancel open stop loss order SL-OPEN-99/,
-      );
-      assert.strictEqual(callOrder.length, 0);
     } finally {
       mockDhanService.getOrders = origGetOrders;
-      mockDhanService.cancelOrder = origCancelOrder;
-      mockDhanService.placeOrder = origPlaceOrder;
     }
   });
 });

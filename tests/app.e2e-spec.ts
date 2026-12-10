@@ -996,7 +996,7 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     assert.strictEqual(res.body.status, 'SUCCESS');
   });
 
-  await t.test('POST /api/positions/stop-loss places SL on open F&O position and POST /api/positions/exit cancels open SL orders', async () => {
+  await t.test('POST /api/positions/stop-loss places SL on open F&O position and PUT /api/orders/:id modifies it', async () => {
     const slRes = await makeMockRequest('POST', '/api/positions/stop-loss', {
       securityId: '45021',
       orderType: 'SL',
@@ -1009,7 +1009,7 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     assert.strictEqual(slRes.body.order.orderType, 'SL');
     assert.strictEqual(slRes.body.order.triggerPrice, 110);
 
-    // Mock an active SL order in getOrders for modify & exit verification
+    // Mock an active SL order in getOrders for modify verification
     const origGetOrders = mockDhanService.getOrders;
     mockDhanService.getOrders = async () => ({
       ok: true,
@@ -1039,13 +1039,6 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
       assert.strictEqual(modRes.status, 200);
       assert.strictEqual(modRes.body.success, true);
       assert.strictEqual(modRes.body.order.triggerPrice, 120);
-
-      const exitRes = await makeMockRequest('POST', '/api/positions/exit', {
-        securityId: '45021',
-      });
-      assert.strictEqual(exitRes.status, 200);
-      assert.strictEqual(exitRes.body.success, true);
-      assert.deepStrictEqual(exitRes.body.cancelledStopLossOrderIds, ['DHAN-SL-777']);
     } finally {
       mockDhanService.getOrders = origGetOrders;
     }
@@ -1322,7 +1315,7 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     assert.strictEqual(traderCancelRes.status, 403);
     assert.ok(traderCancelRes.body.message.includes('Access denied'));
 
-    // 5b. Trader attempts POST /api/positions/stop-loss & POST /api/positions/exit -> 403 Forbidden
+    // 5b. Trader attempts POST /api/positions/stop-loss & DELETE /api/positions -> 403 Forbidden
     const traderSlRes = await makeMockRequest(
       'POST',
       '/api/positions/stop-loss',
@@ -1331,13 +1324,13 @@ test('AppController & Routers E2E (NestJS)', async (t) => {
     );
     assert.strictEqual(traderSlRes.status, 403);
 
-    const traderExitRes = await makeMockRequest(
-      'POST',
-      '/api/positions/exit',
-      { securityId: '45021' },
+    const traderSquareOffAllRes = await makeMockRequest(
+      'DELETE',
+      '/api/positions',
+      undefined,
       { authorization: `Bearer ${traderToken}` },
     );
-    assert.strictEqual(traderExitRes.status, 403);
+    assert.strictEqual(traderSquareOffAllRes.status, 403);
 
     // 6. Trader attempts POST /api/alerts/conditional-order -> 403 Forbidden
     const traderCondAlertRes = await makeMockRequest(

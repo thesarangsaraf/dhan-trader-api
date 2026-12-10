@@ -4,7 +4,6 @@ import { OrdersService } from './orders.service';
 import { PlaceOrderDto } from './dto/place-order.dto';
 import { PlacePositionStopLossDto } from './dto/place-position-stop-loss.dto';
 import { ModifyOrderDto } from './dto/modify-order.dto';
-import { ExitPositionDto } from './dto/exit-position.dto';
 import { GetTradeHistoryDto } from './dto/get-trade-history.dto';
 import { GetLedgerDto } from './dto/get-ledger.dto';
 import { Roles } from '../user-auth/roles.decorator';
@@ -75,19 +74,6 @@ export class OrdersController {
   @ApiResponse({ status: 403, description: 'Forbidden - only admin users can place stop loss orders' })
   async placePositionStopLoss(@Body() dto: PlacePositionStopLossDto) {
     return this.ordersService.placePositionStopLoss(dto);
-  }
-
-  @Post('positions/exit')
-  @Roles(UserRole.ADMIN)
-  @HttpCode(200)
-  @ApiOperation({
-    summary: 'Exit an open position at market price and cancel its open Stop Loss orders (Admin only)',
-  })
-  @ApiResponse({ status: 200, description: 'Position exited and any open SL orders cancelled' })
-  @ApiResponse({ status: 400, description: 'No matching open position or exit rejected by Dhan' })
-  @ApiResponse({ status: 403, description: 'Forbidden - only admin users can exit positions' })
-  async exitPosition(@Body() dto: ExitPositionDto) {
-    return this.ordersService.exitPosition(dto);
   }
 
   @Delete('positions')
