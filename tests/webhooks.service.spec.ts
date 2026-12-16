@@ -355,4 +355,158 @@ describe('WebhooksService (NestJS)', () => {
       assert.strictEqual(stream.body?.quantity, 65);
     }
   });
+
+  it('decouples Dhan Alert Trigger webhooks from Order Postbacks and tracks placed/exited order status without AlertsService', async () => {
+    let ordersCalls = 0;
+    let positionsCalls = 0;
+    let alertsSyncCalls = 0;
+
+    const spyAlertsService: any = {
+      alerts: [],
+      dhanAlerts: [],
+      ensureSynced: async () => {
+        alertsSyncCalls++;
+      },
+      syncWithDhan: async () => {
+        alertsSyncCalls++;
+      },
+    };
+
+    const localInstrumentsService: any = {
+      findBySecurityId: (secId: string) => {
+        if (secId === '52001') {
+          return {
+            symbol: 'NIFTY 22 DEC 25650 CE',
+            customSymbol: 'NIFTY 22 DEC 25650 CE',
+            name: 'NIFTY 50',
+            strikePrice: 25650,
+            optionType: 'CE',
+            expiryDate: '2026-12-22',
+            lotSize: 65,
+            exchangeSegment: 'NSE_FNO',
+          };
+        }
+        return undefined;
+      },
+      getConfiguredIndicesSync: () => [
+        { name: 'NIFTY 50', displayName: 'NIFTY 50', symbol: 'NIFTY', securityId: '13', exchangeSegment: 'IDX_I' },
+      ],
+      getLotSizeForInstrument: () => 65,
+    };
+
+    let positionNetQty = 65;
+    let mockOrders = [
+      {
+        orderId: 'ORD-ENTRY-501',
+        orderStatus: 'TRADED',
+        transactionType: 'BUY',
+        exchangeSegment: 'NSE_FNO',
+        productType: 'INTRADAY',
+        orderType: 'MARKET',
+        securityId: '52001',
+        tradingSymbol: 'NIFTY 22 DEC 25650 CE',
+        quantity: 65,
+        filledQty: 65,
+        averageTradedPrice: 155.4,
+      },
+      {
+        orderId: 'ORD-EXIT-502',
+        orderStatus: 'TRADED',
+        transactionType: 'SELL',
+        exchangeSegment: 'NSE_FNO',
+        productType: 'INTRADAY',
+        orderType: 'MARKET',
+        securityId: '52001',
+        tradingSymbol: 'NIFTY 22 DEC 25650 CE',
+        quantity: 65,
+        filledQty: 65,
+        averageTradedPrice: 172.0,
+      },
+    ];
+
+    const localDhanService: any = {
+      getOrders: async () => {
+        ordersCalls++;
+        return { ok: true, data: mockOrders };
+      },
+      getPositions: async () => {
+        positionsCalls++;
+        return {
+          ok: true,
+          data: [{ securityId: '52001', netQty: positionNetQty }],
+        };
+      },
+    };
+
+    const webhookSvc = new WebhooksService(
+      mockTelegramService,
+      spyAlertsService,
+      localInstrumentsService,
+      localDhanService,
+    );
+
+    // 1. Standalone Dhan Alert Trigger Webhook: NO order/alert lookup or fabrication
+    sentMessages.length = 0;
+    const alertRes = await webhookSvc.handleDhanWebhook({
+      SecurityID: '13',
+      Instrument: 'IDX_I',
+      AlertType: 'PRICE',
+      Condition: 'LTP >= 25650',
+      Notes: 'Nifty breakout level [Webhook: https://example.com/api/webhooks/dhan]',
+    });
+
+    assert.strictEqual(alertRes.webhookType, 'ALERT_TRIGGER');
+    assert.strictEqual(alertRes.data.orderStatus, 'ALERT_TRIGGERED');
+    assert.strictEqual(alertRes.data.instrument, 'NIFTY 50');
+    assert.strictEqual(alertRes.data.targetPrice, 25650);
+    assert.strictEqual(ordersCalls, 0, 'Alert webhook must not call getOrders');
+    assert.strictEqual(positionsCalls, 0, 'Alert webhook must not call getPositions');
+    assert.strictEqual(alertsSyncCalls, 0, 'Alert webhook must not query AlertsService');
+    assert.ok(sentMessages[0].includes('DHAN PRICE ALERT TRIGGERED'));
+    assert.ok(sentMessages[0].includes('LTP &gt;= 25650'));
+    assert.ok(!sentMessages[0].includes('0 units'));
+    assert.ok(!sentMessages[0].includes('Order ID'));
+
+    // 2. Order Postback (Entry BUY TRADED) with zero matching alerts -> enriched purely via orderId & positions
+    sentMessages.length = 0;
+    positionNetQty = 65;
+    const entryOrderRes = await webhookSvc.handleDhanWebhook({
+      orderId: 'ORD-ENTRY-501',
+      orderStatus: 'TRADED',
+      transactionType: 'BUY',
+      securityId: '52001',
+      quantity: 65,
+      price: 0,
+    });
+
+    assert.strictEqual(entryOrderRes.webhookType, 'ORDER_POSTBACK');
+    assert.strictEqual(entryOrderRes.matchedAlertId, undefined);
+    assert.strictEqual(entryOrderRes.data.orderId, 'ORD-ENTRY-501');
+    assert.strictEqual(entryOrderRes.data.orderStatus, 'TRADED');
+    assert.strictEqual(entryOrderRes.data.price, 155.4);
+    assert.strictEqual(entryOrderRes.data.positionStatus, 'OPEN (Net Qty: +65)');
+    assert.ok(sentMessages[0].includes('DHAN ORDER EXECUTED'));
+    assert.ok(sentMessages[0].includes('OPEN (Net Qty: +65)'));
+    assert.ok(!sentMessages[0].includes('Trigger Alert Details'), 'Should omit fake trigger section when no trigger context');
+
+    // 3. Order Postback (Exit SELL TRADED) -> detects position exited (Net Qty: 0)
+    sentMessages.length = 0;
+    positionNetQty = 0;
+    const exitOrderRes = await webhookSvc.handleDhanWebhook({
+      orderId: 'ORD-EXIT-502',
+      orderStatus: 'TRADED',
+      transactionType: 'SELL',
+      securityId: '52001',
+      quantity: 65,
+      filled_qty: 65,
+      averagePrice: 172.0,
+    });
+
+    assert.strictEqual(exitOrderRes.webhookType, 'ORDER_POSTBACK');
+    assert.strictEqual(exitOrderRes.data.orderId, 'ORD-EXIT-502');
+    assert.strictEqual(exitOrderRes.data.action, 'SELL');
+    assert.strictEqual(exitOrderRes.data.positionStatus, 'EXITED (Net Qty: 0)');
+    assert.ok(sentMessages[0].includes('DHAN ORDER EXECUTED — POSITION EXITED'));
+    assert.ok(sentMessages[0].includes('EXITED (Net Qty: 0)'));
+  });
 });

@@ -783,13 +783,53 @@ export class AlertsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Determine default Stop Loss points based on underlying index/instrument
-   * NIFTY 50 -> 12 points
-   * BANK NIFTY -> 20 points
-   * Other instruments -> 15 points
+   * Determine Stop Loss points based on Firestore-configured traded instruments,
+   * falling back to index defaults (NIFTY 50 -> 12, BANK NIFTY -> 20, MIDCAP -> 15, SENSEX -> 30).
    */
   getDefaultSlPoints(instrument: string): number {
-    const upper = (instrument || '').toUpperCase();
+    const upper = (instrument || '').trim().toUpperCase();
+    if (this.instrumentsService && typeof this.instrumentsService.getConfiguredIndicesSync === 'function') {
+      const configured = this.instrumentsService.getConfiguredIndicesSync();
+      if (Array.isArray(configured) && configured.length > 0) {
+        const match = configured.find((idx: any) => {
+          const secId = String(idx.securityId || '');
+          const names = [
+            idx.displayName,
+            idx.symbol,
+            idx.name,
+            idx.symbolName,
+            idx.underlyingSymbol,
+          ]
+            .filter(Boolean)
+            .map((v) => String(v).trim().toUpperCase());
+
+          if (names.includes(upper)) return true;
+          if (upper.includes('BANK') && (secId === '25' || names.some((n) => n.includes('BANK')))) return true;
+          if (
+            (upper.includes('MIDCAP') || upper.includes('MIDCP')) &&
+            (secId === '442' || names.some((n) => n.includes('MIDCAP') || n.includes('MIDCP')))
+          ) {
+            return true;
+          }
+          if (upper.includes('SENSEX') && (secId === '51' || names.some((n) => n.includes('SENSEX')))) return true;
+          if (
+            upper.includes('NIFTY') &&
+            !upper.includes('BANK') &&
+            !upper.includes('MID') &&
+            (secId === '13' || names.some((n) => n === 'NIFTY' || n === 'NIFTY 50'))
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        const configuredPts = Number((match as any)?.stopLossPoints);
+        if (Number.isFinite(configuredPts) && configuredPts > 0) {
+          return configuredPts;
+        }
+      }
+    }
+
     if (upper.includes('BANK')) return 20;
     if (upper.includes('MIDCAP') || upper.includes('MIDCP')) return 15;
     if (upper.includes('SENSEX')) return 30;

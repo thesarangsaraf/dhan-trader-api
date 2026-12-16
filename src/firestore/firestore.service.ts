@@ -213,6 +213,8 @@ function stripToCleanFirestoreInstrument(raw: Partial<TradedInstrumentRecord>, f
       ? base.preferredLotOptions
       : undefined;
   const preferredLotOptions = normalizePreferredLotOptions(rawOptions, preferredLots);
+  const parsedSl = Number(raw.stopLossPoints ?? base.stopLossPoints ?? 0);
+  const stopLossPoints = Number.isFinite(parsedSl) && parsedSl >= 0 ? parsedSl : Number(base.stopLossPoints ?? 0);
   return {
     exchId: raw.exchId ?? base.exchId ?? '',
     segment: raw.segment ?? base.segment ?? '',
@@ -255,7 +257,7 @@ function stripToCleanFirestoreInstrument(raw: Partial<TradedInstrumentRecord>, f
     optTickSize: Number(raw.optTickSize ?? base.optTickSize ?? 0),
     preferredLots,
     preferredLotOptions,
-    stopLossPoints: Number(raw.stopLossPoints ?? base.stopLossPoints ?? 0),
+    stopLossPoints,
     ...(raw.enabled !== undefined
       ? { enabled: Boolean(raw.enabled) }
       : base.enabled !== undefined

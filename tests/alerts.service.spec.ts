@@ -419,4 +419,22 @@ test('AlertsService (NestJS)', async (t) => {
     assert.strictEqual(fetched.orders?.[0]?.lots, 15);
     assert.strictEqual(fetched.orders?.[0]?.lotSize, 65);
   });
+
+  await t.test('uses Firestore-configured stopLossPoints from InstrumentsService before static defaults', () => {
+    const origGetConfigured = mockInstrumentsService.getConfiguredIndicesSync;
+    mockInstrumentsService.getConfiguredIndicesSync = () => [
+      { symbol: 'NIFTY 50', name: 'NIFTY 50', displayName: 'NIFTY 50', securityId: '13', exchangeSegment: 'IDX_I', instrumentType: 'INDEX', lotSize: 65, stopLossPoints: 18 },
+      { symbol: 'BANK NIFTY', name: 'BANK NIFTY', displayName: 'BANK NIFTY', securityId: '25', exchangeSegment: 'IDX_I', instrumentType: 'INDEX', lotSize: 30, stopLossPoints: 25 },
+      { symbol: 'SENSEX', name: 'SENSEX', displayName: 'SENSEX', securityId: '51', exchangeSegment: 'IDX_I', instrumentType: 'INDEX', lotSize: 20, stopLossPoints: 35 },
+      { symbol: 'MIDCAP NIFTY', name: 'MIDCAP NIFTY', displayName: 'MIDCAP NIFTY', securityId: '442', exchangeSegment: 'IDX_I', instrumentType: 'INDEX', lotSize: 120, stopLossPoints: 10 },
+    ] as any;
+    try {
+      assert.strictEqual(service.getDefaultSlPoints('NIFTY 50'), 18);
+      assert.strictEqual(service.getDefaultSlPoints('BANK NIFTY'), 25);
+      assert.strictEqual(service.getDefaultSlPoints('SENSEX'), 35);
+      assert.strictEqual(service.getDefaultSlPoints('MIDCAP NIFTY'), 10);
+    } finally {
+      mockInstrumentsService.getConfiguredIndicesSync = origGetConfigured;
+    }
+  });
 });

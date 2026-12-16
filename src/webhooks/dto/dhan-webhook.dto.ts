@@ -188,4 +188,28 @@ export class DhanWebhookDto {
   @IsString()
   @IsOptional()
   alertRemarks?: string;
+
+  // Dhan Alert Trigger Webhook PascalCase fields (Go-http-client postback on alert triggers)
+  @ApiPropertyOptional({ description: 'Dhan Alert Trigger SecurityID (numeric string or number)', example: '13' })
+  @IsOptional()
+  SecurityID?: string | number;
+
+  @ApiPropertyOptional({ description: 'Dhan Alert Trigger Instrument name or segment', example: 'NIFTY 50' })
+  @IsString()
+  @IsOptional()
+  Instrument?: string;
+
+  @ApiPropertyOptional({ description: 'Dhan Alert Trigger AlertType', example: 'PRICE' })
+  @IsString()
+  @IsOptional()
+  AlertType?: string;
+
+  @ApiPropertyOptional({ description: 'Dhan Alert Trigger Condition expression or object', example: 'LTP >= 25650' })
+  @IsOptional()
+  Condition?: any;
+
+  @ApiPropertyOptional({ description: 'Dhan Alert Trigger Notes / userNote', example: 'Nifty 25650 call entry' })
+  @IsString()
+  @IsOptional()
+  Notes?: string;
 }
